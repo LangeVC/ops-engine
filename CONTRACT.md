@@ -442,14 +442,50 @@ its build (`console_scripts` entry point in `pyproject.toml`, module
 `ops_engine.release_attach`). It takes a tag and an artifact directory and, for
 every declared release destination, finds or creates the release, converges it
 (REA-012), attaches the files (REA-013) and verifies the declared asset set by
-reading the release back (REA-014). It works the same from a Forgejo runner and
-a GitHub runner: the argv does not name a forge, and each destination is
-resolved from the same Layer-2 + `.ops.yaml` merge the engine uses.
+reading the release back (REA-014). Each destination is resolved from the same
+Layer-2 + `.ops.yaml` merge the engine uses, and each supplies its own
+credential: the runner populates only the variables it holds, and a destination
+whose variable is absent fails by name. A GitHub runner therefore needs no
+Forgejo credential; it passes a token for its GitHub destination and selects
+that destination with `--destination`.
 
 ```text
 ops-engine-release-attach [--config config.yml] --repo org/name --tag v1.2.3 \
     --artifacts dist [--repo-dir .] [--name-template T] \
-    [--notes-file F] [--body-file F] [--ticket-prefix P ...]
+    [--notes-file F] [--body-file F] [--ticket-prefix P ...] \
+    [--destination FORGE:REPO ...]
+```
+
+`--destination FORGE:REPO` (repeatable) narrows a run to the named declared
+destinations, in the form the report's `destination` field uses
+(`forge:owner/name`, matching a destination declared in `.ops.yaml`). Only the
+selected destinations are resolved, credentialed, published to and verified;
+an unselected destination is never contacted. A selector that names no declared
+destination is a usage error that exits `2` and names both the selector and the
+declared labels. Without the option every declared destination is used exactly
+as before.
+
+On a GitHub runner the walkthrough below applies: the built-in
+`secrets.GITHUB_TOKEN` is passed as `GH_MIRROR_TOKEN` (the variable the GitHub
+destination declares), the job grants `contents: write` so the token may create
+the release and upload assets, and `--destination` selects only the GitHub
+destination. No Forgejo variable is set, so no Forgejo credential reaches the
+runner.
+
+```yaml
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attach release assets
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ops-engine-release-attach --repo org/name --tag "$GITHUB_REF_NAME" \
+            --artifacts dist --repo-dir . \
+            --destination github:org/name
 ```
 
 `--config` is optional. Without it the command builds the minimal Layer-2
@@ -467,6 +503,17 @@ The credentials come from the environment variables each destination declares
 (`credential_variable`); the runner populates the ones it holds. `--repo-dir`
 is the repository root holding `.ops.yaml`; it is always passed to the engine,
 so `release.assets` is read and verified.
+
+**No notes source leaves an existing body alone (RA-004).** A run that supplies
+no notes source — no `--notes-file`, no `--body-file`, no `--changelog-url` and
+no `forge_hosts` in `.ops.yaml` — has nothing to compare an existing release's
+body against, so it does not compare it: an existing body is **left untouched**
+(byte-identical to whatever the destination already carries, such as the body a
+layover composed with its CHANGELOG link), the declared files still missing are
+uploaded, and the run exits `0`. An absent release is still created by such a
+GitHub-only attach. With a notes source (any of those four inputs) the body
+comparison and the refusal for a differing body stand (§ *Effect on existing
+releases*): the destination fails and nothing is written.
 
 **Report schema v1** (`ops-engine-release-attach-report/v1`) is printed to
 stdout as JSON, one run per invocation:
@@ -1300,6 +1347,12 @@ against the body this call writes, not the raw notes:
   difference — the same rule as the title and notes handling.
 - An existing release whose body already matches (the tag's CHANGELOG section is
   present) is left alone.
+- A run that supplies **no notes source** (no notes, no body and no CHANGELOG
+  link — see *No notes source leaves an existing body alone* above) does not
+  compare the body at all: the existing body is left untouched while the title
+  and the declared files are still judged and the missing files uploaded. With a
+  notes source the CHANGELOG-section rule above stands and a differing body
+  fails the destination with nothing written.
 - Attribution does not change those outcomes (D1): a release authored by
   another account is judged and converged the same way, while `publishers`
   still names the publisher. The only outcome specific to a foreign release is

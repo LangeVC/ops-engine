@@ -8,9 +8,34 @@ A repository workflow builds its declared files and then runs one command:
 For every declared release destination it finds or creates the release,
 converges it to the intended state (REA-012), attaches the files (REA-013) and
 verifies the declared asset set by reading the release back (REA-014). The
-same argv works from a Forgejo runner and a GitHub runner: the runner supplies
-the credentials its workflow already holds, and the command resolves each
-destination from the same config the engine uses.
+command resolves each destination from the same config the engine uses, and
+each destination supplies its own credential: the runner populates only the
+variables it holds, and a destination whose variable is absent fails by name.
+A GitHub runner therefore needs no Forgejo credential.
+
+``--destination FORGE:REPO`` (repeatable) narrows a run to the named declared
+destinations, in the form the report's ``destination`` field uses
+(``forge:owner/name``). Only the selected destinations are resolved,
+credentialed, published to and verified; a selector that names no declared
+destination is a usage error that exits ``2``. Without the option every
+declared destination is used. On a GitHub runner, pass
+``secrets.GITHUB_TOKEN`` as ``GH_MIRROR_TOKEN``, grant ``contents: write`` on
+the job and select ``--destination github:org/name``; no Forgejo credential is
+set. A workflow step showing that is::
+
+    permissions:
+      contents: write
+    jobs:
+      attach:
+        runs-on: ubuntu-latest
+        steps:
+          - name: Attach release assets
+            env:
+              GH_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            run: |
+              ops-engine-release-attach --repo org/name --tag "$GITHUB_REF_NAME" \\
+                --artifacts dist --repo-dir . \\
+                --destination github:org/name
 
 ``--config`` is optional. A repository that declares its destinations, release
 block and ``release.assets`` in its own ``.ops.yaml`` needs no Layer-2 file:
@@ -33,8 +58,9 @@ Exit codes (CONTRACT.md, "Release attach CLI"):
 * ``1`` at least one destination failed by name; the report's ``failure``
   strings name the file and the destination.
 * ``2`` the command could not resolve what to publish (a bad config, a
-  missing artifact directory, an unknown forge): a named usage error, printed
-  as the same report shape with ``ok: false``.
+  missing artifact directory, an unknown forge, or a ``--destination`` that
+  names no declared destination): a named usage error, printed as the same
+  report shape with ``ok: false``.
 """
 
 from __future__ import annotations
@@ -44,13 +70,17 @@ import asyncio
 import json
 import os
 import sys
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
+
+import yaml
 
 from ops_engine.adapters.base import ForgeAdapter
 from ops_engine.adapters.factory import Credential
 from ops_engine.config_loader import (
+    Destination,
     OpsEngineConfig,
     RepoConfig,
     load_config_file,
@@ -83,6 +113,10 @@ class AttachRequest:
     repo: str
     tag_name: str
     artifact_dir: Path
+    # The directory whose ``.ops.yaml`` the engine merges. A ``--destination``
+    # run points this at the temporary directory holding the narrowed file, so
+    # the engine resolves exactly the selected destinations and nothing else;
+    # without the option it is the repository root ``--repo-dir`` names.
     repo_dir: Path
     name_template: str
     notes: str
@@ -102,6 +136,20 @@ class AttachRequest:
     # overrides), so an attach run composes the same body a layover did. Empty
     # composes no link, as 3.7.1 did.
     changelog_url: str = ""
+    # The narrowed ``.ops.yaml`` directory this run must use, or None when no
+    # ``--destination`` narrowed the run (then ``repo_dir`` is used unchanged).
+    # A selected run needs a Layer-3 file that declares only the selected
+    # destinations, so the engine resolves nothing else; the object is held so
+    # the directory outlives the request until the run finishes.
+    layer3_temp: Optional[tempfile.TemporaryDirectory] = field(
+        default=None, repr=False, compare=False
+    )
+
+    def cleanup(self) -> None:
+        """Remove the temporary narrowed directory, if one was made."""
+        if self.layer3_temp is not None:
+            self.layer3_temp.cleanup()
+            self.layer3_temp = None
 
 
 def request_from_args(
@@ -110,10 +158,10 @@ def request_from_args(
     """Resolve the command line into a request, refusing a named input error.
 
     The credentials come from the environment variables each destination
-    declares (``credential_variable``) — the same variable the shipped
-    workflow populates — so the same argv is correct on either runner. A
-    variable that names a secret is read by that name; ``environment`` is the
-    runner's environment (``os.environ`` by default).
+    declares (``credential_variable``); the runner populates only the ones it
+    holds, so a destination whose variable is absent fails by name. A variable
+    that names a secret is read by that name; ``environment`` is the runner's
+    environment (``os.environ`` by default).
 
     Without ``--config`` the command builds the minimal Layer-2 stand-in the
     engine needs — one repository entry named by ``--repo`` — and lets the
@@ -135,6 +183,29 @@ def request_from_args(
             config = load_config_file(args.config)
         except Exception as exc:  # noqa: BLE001 (a usage error, reported by name)
             raise AttachUsageError(f"cannot load config {args.config}: {exc}") from exc
+    else:
+        config = _config_from_ops_yaml(args.repo, repo_dir)
+
+    selectors = list(getattr(args, "destination", None) or [])
+    layer3_temp: Optional[tempfile.TemporaryDirectory] = None
+    request_repo_dir = repo_dir
+    if selectors:
+        # Only the selected destinations are resolved, credentialed, published
+        # to and verified. The engine re-reads the Layer-3 file from the
+        # directory it is given, so selection is expressed by handing it a
+        # narrowed ``.ops.yaml`` that declares exactly these destinations; the
+        # unchecked destinations are then never resolved and no adapter is
+        # built for them.
+        try:
+            declared = resolve_destinations(
+                config, args.repo, repo_dir=str(repo_dir)
+            )
+        except Exception as exc:  # noqa: BLE001 (a usage error, reported by name)
+            raise AttachUsageError(str(exc)) from exc
+        selected = _select_destinations(selectors, declared)
+        variables = [destination.credential_variable for destination in selected]
+        layer3_temp, request_repo_dir = _narrow_layer3(repo_dir, selected)
+    elif args.config:
         # The destinations already resolved from the config say which variables
         # supply their credentials; the command reads exactly those.
         variables = [
@@ -142,7 +213,6 @@ def request_from_args(
             for destination in _all_destinations(config)
         ]
     else:
-        config = _config_from_ops_yaml(args.repo, repo_dir)
         # Without a Layer-2 file the destinations are the Layer-3 declaration
         # itself; read the same resolved list the engine will publish to.
         variables = [
@@ -154,6 +224,8 @@ def request_from_args(
 
     artifact_dir = Path(args.artifacts)
     if not artifact_dir.is_dir():
+        if layer3_temp is not None:
+            layer3_temp.cleanup()
         raise AttachUsageError(
             f"artifact directory {artifact_dir} does not exist or is not a directory"
         )
@@ -174,22 +246,107 @@ def request_from_args(
         if args.body_file:
             release_body = Path(args.body_file).read_text(encoding="utf-8")
     except OSError as exc:
+        if layer3_temp is not None:
+            layer3_temp.cleanup()
         raise AttachUsageError(f"cannot read a text input: {exc}") from exc
+
+    try:
+        name_template = _resolve_name_template(args, config, repo_dir)
+        changelog_url = _resolve_changelog_url(args, config, env, repo_dir)
+    except AttachUsageError:
+        if layer3_temp is not None:
+            layer3_temp.cleanup()
+        raise
 
     return AttachRequest(
         config=config,
         repo=args.repo,
         tag_name=args.tag,
         artifact_dir=artifact_dir,
-        repo_dir=repo_dir,
-        name_template=_resolve_name_template(args, config, repo_dir),
+        repo_dir=request_repo_dir,
+        name_template=name_template,
         notes=notes,
         release_body=release_body,
         ticket_prefixes=list(args.ticket_prefix) if args.ticket_prefix else None,
         credentials=credentials,
         base_url=(env.get("FORGEJO_BASE_URL") or "").strip(),
-        changelog_url=_resolve_changelog_url(args, config, env, repo_dir),
+        changelog_url=changelog_url,
+        layer3_temp=layer3_temp,
     )
+
+
+def _select_destinations(
+    selectors: Iterable[str], declared: Iterable[Destination]
+) -> list[Destination]:
+    """The declared destinations named by ``--destination`` selectors.
+
+    A selector is the ``forge:repo`` label the report uses, matched verbatim
+    against the declared destinations. A selector that names no declared
+    destination is a usage error: it names the selector and every declared
+    label, so a typo is corrected against the config rather than silently
+    publishing nothing.
+
+    Raises:
+        AttachUsageError: a selector matches no declared destination.
+    """
+    declared = list(declared)
+    labels = [f"{destination.forge}:{destination.repo}" for destination in declared]
+    by_label = dict(zip(labels, declared))
+    selected: list[Destination] = []
+    unknown: list[str] = []
+    for selector in selectors:
+        destination = by_label.get(selector)
+        if destination is None:
+            unknown.append(selector)
+        elif destination not in selected:
+            selected.append(destination)
+    if unknown:
+        declared_text = ", ".join(labels) if labels else "(none)"
+        raise AttachUsageError(
+            f"no declared destination matches --destination "
+            f"{', '.join(unknown)}; declared destinations are: {declared_text}"
+        )
+    return selected
+
+
+def _destination_entry(destination: Destination) -> dict:
+    """A destination as the mapping the narrowing ``.ops.yaml`` carries."""
+    return destination.model_dump()
+
+
+def _narrow_layer3(
+    repo_dir: Path, selected: list[Destination]
+) -> tuple[tempfile.TemporaryDirectory, Path]:
+    """A temporary directory whose ``.ops.yaml`` declares only ``selected``.
+
+    The engine re-reads Layer 3 from the directory it is given, so handing it
+    this directory makes it resolve exactly the selected destinations while the
+    remaining Layer-3 fields (release block, ``release.assets``, ``forge_hosts``,
+    tracker prefixes, install block) survive from the original file. The
+    deprecated ``mirror`` aliases are cleared so a Layer-2 alias cannot add an
+    unselected destination back. Returns the temporary directory (kept alive by
+    the caller) and the directory to use as the run's ``repo_dir``.
+    """
+    raw: dict = {}
+    source = repo_dir / ".ops.yaml"
+    if source.is_file():
+        try:
+            loaded = yaml.safe_load(source.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:  # noqa: BLE001
+            raise AttachUsageError(f"cannot read {source}: {exc}") from exc
+        if isinstance(loaded, dict):
+            raw = dict(loaded)
+        elif loaded is not None:
+            raise AttachUsageError(
+                f"{source} is not a mapping; cannot select a destination from it"
+            )
+    raw["destinations"] = [_destination_entry(destination) for destination in selected]
+    raw["mirror"] = {}
+    temp = tempfile.TemporaryDirectory(prefix="ops-engine-attach-")
+    (Path(temp.name) / ".ops.yaml").write_text(
+        yaml.safe_dump(raw, sort_keys=False), encoding="utf-8"
+    )
+    return temp, Path(temp.name)
 
 
 def _resolve_name_template(
@@ -635,6 +792,18 @@ def _parser() -> argparse.ArgumentParser:
             "absent, the repository's declared tracker_prefixes arm the gate"
         ),
     )
+    parser.add_argument(
+        "--destination",
+        action="append",
+        default=None,
+        metavar="FORGE:REPO",
+        help=(
+            "publish to only this declared destination (repeatable); only the "
+            "selected destinations are resolved, credentialed, published to "
+            "and verified. A selector that matches no declared destination is "
+            "a usage error (exit 2). Absent, every declared destination is used"
+        ),
+    )
     return parser
 
 
@@ -684,6 +853,8 @@ def main(
     except Exception as exc:  # noqa: BLE001 (a named failure, never a traceback)
         print(json.dumps(usage_report(f"{type(exc).__name__}: {exc}"), indent=2))
         return EXIT_USAGE
+    finally:
+        request.cleanup()
 
     payload = render_report(report)
     print(json.dumps(payload, indent=2))

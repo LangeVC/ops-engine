@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.8.0
+
+`ops-engine-release-attach` published only a subset of a repository's declared destinations, and only when it was asked to narrow a run. A workflow that selected a destination with `--destination FORGE:REPO` could publish to one forge alone, but a run without the flag always tried every declared destination and needed every credential. A repository whose release lives on GitHub alone therefore could not publish from a GitHub runner without also having, and partly setting up, a Forgejo destination.
+
+- `--destination FORGE:REPO` selects the destinations a run resolves, credentials, publishes to and verifies, and is repeatable. Only the named declared destinations take part; the others are left untouched, so a run can carry one destination without any other. A selector that names no declared destination is a usage error that exits `2`, naming both the selector and the declared labels; without the option every declared destination is used.
+- Every destination supplies its own credential from the environment variable it declares (`credential_variable`), and the runner populates only the variables it holds. A GitHub runner needs no Forgejo credential for a GitHub release: passing `secrets.GITHUB_TOKEN` as `GH_MIRROR_TOKEN` with `contents: write` on the job is enough to publish to a GitHub destination, and selecting it with `--destination github:org/name` keeps Forgejo out of the run entirely.
+- An attach with **no notes source** (no `--notes-file`, no `--body-file`, no `--changelog-url` and no `forge_hosts`) no longer refuses a release the layover created. With nothing to compare the existing body against it does not compare: the body is **left untouched** (byte-identical to the layover's composed body, CHANGELOG link included), the declared files still missing are uploaded and the run exits `0`. An absent release is still created. With a notes source the body comparison and the refusal for a differing body stand.
+
 ## 3.7.4
 
 The Forgejo pull skipped a GitHub destination whose repository name differed from the Forgejo one only in letter case. The pull paired the two destinations by an exact string comparison, so `capacium/capacium` on Forgejo never matched `Capacium/capacium` on GitHub, and it then asked GitHub for the Forgejo spelling. A repository spelled differently on the two forges therefore mirrored nothing, silently.

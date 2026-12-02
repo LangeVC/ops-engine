@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-3.7.4-blue.svg" alt="Version 3.7.4">
+  <img src="https://img.shields.io/badge/version-3.8.0-blue.svg" alt="Version 3.8.0">
   <img src="https://img.shields.io/badge/python-3.10+-blue.svg" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/License-Apache%202.0-green.svg" alt="License: Apache 2.0">
   <img src="https://img.shields.io/badge/architecture-config--driven-orange.svg" alt="Architecture: Config-Driven">
@@ -15,7 +15,7 @@
 
 > **Repository provenance.** The canonical home of this repository is Forgejo
 > at `git.langevc.com/langevc/ops-engine`. The GitHub repository is a mirror.
-> Release 3.7.4 is published on the canonical Forgejo and on its public mirror,
+> Release 3.8.0 is published on the canonical Forgejo and on its public mirror,
 > the GitHub repository, with the body written on each destination.
 
 ## The Problem
@@ -160,7 +160,36 @@ attaches the built files and verifies the declared asset set:
 
 ```bash
 ops-engine-release-attach --repo org/name --tag vX.Y.Z --artifacts dist/ \
-  --notes-file notes.md
+  --notes-file notes.md [--destination FORGE:REPO ...]
+```
+
+Each destination supplies its own credential from the environment variable it
+declares (`credential_variable`); the runner populates only the variables it
+holds. Use `--destination FORGE:REPO` (repeatable) to narrow a run to the named
+declared destinations — for example `--destination github:org/name`. Only the
+selected destinations are resolved, credentialed, published to and verified. A
+selector that names no declared destination is a usage error that exits `2` and
+names both the selector and the declared labels. Without the option every
+declared destination is used.
+
+On a GitHub runner the built-in token is enough for a GitHub destination: pass
+`secrets.GITHUB_TOKEN` as `GH_MIRROR_TOKEN`, grant `contents: write` on the
+job and select the destination. No Forgejo credential is set or read:
+
+```yaml
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attach release assets
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ops-engine-release-attach --repo org/name --tag "$GITHUB_REF_NAME" \
+            --artifacts dist --repo-dir . \
+            --destination github:org/name
 ```
 
 The composed release body carries a CHANGELOG link. That link is derived from
@@ -176,9 +205,16 @@ derived link:
   nor `--changelog-url` reaches it.
 
 With neither a declared `forge_hosts` entry nor `--changelog-url`, the command
-composes no link. If a release already exists with a different body, the
-command refuses and names both inputs that would settle the mismatch:
-`forge_hosts` in `.ops.yaml` and `--changelog-url`.
+composes no link.
+
+A run with **no notes source** — no `--notes-file`, no `--body-file`, no
+`--changelog-url` and no `forge_hosts` — has nothing to compare an existing
+release's body against, so it does not compare it; the existing body is
+left untouched, byte-identical to the body a layover composed, while the
+declared files still missing are uploaded and the run exits `0`. An absent
+release is still created. With a notes source the body comparison stands: a
+body that differs from the supplied notes fails the destination and nothing
+is written.
 
 ### Auto-Merge
 
