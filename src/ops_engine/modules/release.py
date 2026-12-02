@@ -620,6 +620,13 @@ class ReleaseHandler:
             )
         else:
             effective_body = None
+        # RA-004: a run that supplies no notes source has nothing to compare an
+        # existing release's body against. ``release_notes`` empty and no body
+        # composed (nothing declared and no ``changelog_url``) means exactly
+        # that: the body is left untouched and only the title and the files are
+        # judged. With a notes source — non-empty notes, or a composed/passed
+        # body — the comparison and the refusal stand (D3).
+        compare_body = bool(release_notes.strip()) or effective_body is not None
         # The gate vocabulary: an explicit argument wins; omitted, the
         # repository's own declaration (Layer 2 + Layer 3) is used, and an
         # empty declaration refuses nothing.
@@ -878,6 +885,7 @@ class ReleaseHandler:
                         adapter, destination, report, audit, tag_name, label,
                         release_name, release_notes, artifacts, per_dest_login,
                         release_body=effective_body,
+                        compare_body=compare_body,
                     )
                     await _pull_after_write(adapter, destination, label)
                     await _verify(adapter, destination, label)
@@ -904,6 +912,7 @@ class ReleaseHandler:
                         release_name, release_notes, artifacts, per_dest_login,
                         release_body=effective_body,
                         duplicate_detail=duplicate_detail,
+                        compare_body=compare_body,
                     )
                     await _pull_after_write(adapter, destination, label)
                     await _verify(adapter, destination, label)
@@ -1231,6 +1240,7 @@ async def _judge_existing_release(
     publisher_login: str = "",
     release_body: str | None = None,
     duplicate_detail: str = "",
+    compare_body: bool = True,
 ) -> None:
     """Record what ``destination`` already holds for ``tag_name``.
 
@@ -1252,6 +1262,12 @@ async def _judge_existing_release(
     empty gets the body supplemented (patched in), and one whose body does not
     contain the tag's CHANGELOG section is left untouched and fails that
     destination with a named error.
+
+    ``compare_body`` (RA-004) is False exactly when this run supplied no notes
+    source: no notes, no body and no CHANGELOG link. The existing body is then
+    not compared — it stays exactly as found — while the title and the declared
+    files are still judged and the missing ones uploaded. A passed
+    ``release_body`` always implies a source and is never suppressed.
     """
     # Attributing the release to a publisher is a report fact, not a write
     # gate: it never exempts the object from convergence (D1 supersedes
@@ -1270,6 +1286,32 @@ async def _judge_existing_release(
                     f"Release {tag_name} on {label} was published by another "
                     "publisher; converging it to the intended state (D1)"
                 )
+    if not compare_body:
+        # RA-004: no notes source. Judge the title and the declared files, and
+        # upload the missing ones, but never compare or write the body: it
+        # stays byte-identical to whatever the destination already carries (the
+        # layover's composed body). An absent release never reaches here; the
+        # caller creates it with the body the notes source supplies (none).
+        if await _try_supplement_without_body(
+            adapter, destination, report, audit, tag_name, label,
+            release_name, artifacts, duplicate_detail=duplicate_detail,
+        ):
+            return
+        problems = await _existing_release_problems(
+            adapter, destination, tag_name, release_name, artifacts,
+            release_notes=None,
+        )
+        if problems:
+            _record_incomplete(
+                report, audit, tag_name, label, problems,
+                duplicate_detail=duplicate_detail,
+            )
+            return
+        logger.info(f"Release {tag_name} already exists on {label}, skipping")
+        report.skipped.append(label)
+        report.body_states.setdefault(label, "skipped")
+        _audit_destination(audit, tag_name, label, "skipped", duplicate_detail)
+        return
     if release_body is not None:
         if await _try_supplement_body(
             adapter, destination, report, audit, tag_name, label,
@@ -1318,6 +1360,81 @@ async def _judge_existing_release(
     report.skipped.append(label)
     report.body_states.setdefault(label, "skipped")
     _audit_destination(audit, tag_name, label, "skipped", duplicate_detail)
+
+
+async def _try_supplement_without_body(
+    adapter: ForgeAdapter,
+    destination: Destination,
+    report: "PublicationReport",
+    audit: Optional[list[str]],
+    tag_name: str,
+    label: str,
+    release_name: str,
+    artifacts: list[tuple[str, bytes]],
+    duplicate_detail: str = "",
+) -> bool:
+    """Converge title and files when this run supplies no notes source (RA-004).
+
+    The destination's body is never read for comparison and never written, so
+    an existing layover body stays byte-identical. Only the title and the
+    declared files are judged: the missing files are uploaded and a title that
+    is not the gated one is corrected. A name attached with another digest is
+    a conflict that fails the destination by name and writes nothing.
+
+    Returns True when the destination was handled (converged or failed); False
+    leaves the judgement to the caller (nothing to change, or an adapter that
+    cannot write). Nothing is re-created or deleted.
+    """
+    found = await adapter.find_release(destination.repo, tag_name)
+    if not isinstance(found, dict) or found.get("id") is None:
+        return False
+    title = found.get("name")
+    retitle = not (isinstance(title, str) and title == release_name)
+    missing, conflicts = _plan_attachments(found.get("assets"), artifacts)
+    if conflicts:
+        parts = [f"existing_release_id={found['id']}"]
+        if retitle:
+            parts.append(f"title is {title!r}, expected {release_name!r}")
+        detail = "; ".join([*parts, *conflicts])
+        logger.error(f"partial publication: {label} failed: {detail}")
+        report.failed.append(label)
+        report.failure_details[label] = detail
+        report.body_states[label] = f"failed: {detail}"
+        _audit_destination(
+            audit, tag_name, label, "failed",
+            _with_duplicate(duplicate_detail, detail),
+        )
+        return True
+    if not retitle and not missing:
+        return False
+    try:
+        if retitle:
+            await adapter.update_release_title(
+                destination.repo, found["id"], release_name
+            )
+        for name, data in missing:
+            await adapter.upload_release_asset(
+                repo_full_name=destination.repo,
+                release_id=found["id"],
+                asset_name=name,
+                data=data,
+            )
+    except NotImplementedError:
+        return False
+    parts = [f"existing_release_id={found['id']}"]
+    if retitle:
+        parts.append(f"title corrected from {title!r} to {release_name!r}")
+    if missing:
+        parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+    detail = "; ".join(parts)
+    logger.info(f"Release {tag_name} on {label} converged: {detail}")
+    report.supplemented.append(label)
+    report.body_states[label] = "supplemented"
+    _audit_destination(
+        audit, tag_name, label, "supplemented",
+        _with_duplicate(duplicate_detail, detail),
+    )
+    return True
 
 
 async def _try_supplement_body(
