@@ -36,12 +36,17 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _build(out: Path) -> Path:
-    """Run the build the workflow runs, ``--outdir`` to a fresh directory."""
+def _build(out: Path, python: str) -> Path:
+    """Run the build the workflow runs, ``--outdir`` to a fresh directory.
+
+    ``python`` is the builder the suite provisions (``python_with_build``): the
+    interpreter running the suite when it has ``build``, otherwise a venv with
+    the pinned build set. The command is the same ``-m build`` either way.
+    """
     env = dict(os.environ)
     env["SOURCE_DATE_EPOCH"] = SOURCE_DATE_EPOCH
     subprocess.run(
-        [sys.executable, "-m", "build", "--sdist", "--wheel", "--outdir", str(out)],
+        [python, "-m", "build", "--sdist", "--wheel", "--outdir", str(out)],
         cwd=REPO_ROOT,
         env=env,
         check=True,
@@ -80,9 +85,9 @@ def _sbom_code(sbom_file: Path) -> str:
     )
 
 
-def _stage_assets(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+def _stage_assets(tmp_path: Path, python: str) -> tuple[Path, Path, Path, Path]:
     """Build once and arrange wheel, sdist, SHA256SUMS and sbom in one dir."""
-    dist = _build(tmp_path / "run")
+    dist = _build(tmp_path / "run", python)
     wheel = next(dist.glob("*.whl"))
     sdist = next(dist.glob("*.tar.gz"))
 
@@ -133,10 +138,10 @@ def test_build_backend_is_pinned():
     assert "hatchling==" in PYPROJECT.read_text(encoding="utf-8")
 
 
-def test_two_builds_from_same_tree_are_byte_identical(tmp_path):
+def test_two_builds_from_same_tree_are_byte_identical(tmp_path, python_with_build):
     """Two independent builds produce byte-identical wheel and sdist."""
-    dist1 = _build(tmp_path / "run1")
-    dist2 = _build(tmp_path / "run2")
+    dist1 = _build(tmp_path / "run1", python_with_build)
+    dist2 = _build(tmp_path / "run2", python_with_build)
 
     wheels1 = sorted(dist1.glob("*.whl"))
     wheels2 = sorted(dist2.glob("*.whl"))
@@ -186,9 +191,9 @@ def test_workflow_documents_one_command_sequence_for_four_assets():
     assert "sbom.cdx.json" in WORKFLOW_CONTENT
 
 
-def test_four_assets_are_produced_with_sizes(tmp_path):
+def test_four_assets_are_produced_with_sizes(tmp_path, python_with_build):
     """Running the build sequence yields four assets with non-zero sizes."""
-    wheel, sdist, sums_file, sbom_file = _stage_assets(tmp_path)
+    wheel, sdist, sums_file, sbom_file = _stage_assets(tmp_path, python_with_build)
     assets = [wheel, sdist, sums_file, sbom_file]
     assert sum(1 for a in assets if a.is_file()) == 4
     sizes = {a.name: a.stat().st_size for a in assets}
@@ -199,9 +204,9 @@ def test_four_assets_are_produced_with_sizes(tmp_path):
 # --- Criterion 3: SHA256SUMS covers wheel and sdist, verifies with -c --------
 
 
-def test_sha256sums_covers_archives_and_verifies(tmp_path):
+def test_sha256sums_covers_archives_and_verifies(tmp_path, python_with_build):
     """SHA256SUMS has exactly the wheel and sdist, and ``sha256sum -c`` passes."""
-    wheel, sdist, sums_file, _ = _stage_assets(tmp_path)
+    wheel, sdist, sums_file, _ = _stage_assets(tmp_path, python_with_build)
     stage = sums_file.parent
 
     lines = sums_file.read_text(encoding="utf-8").splitlines()
@@ -214,9 +219,9 @@ def test_sha256sums_covers_archives_and_verifies(tmp_path):
     assert "OK" in r.stdout
 
 
-def test_sha256sums_fails_on_tampered_byte(tmp_path):
+def test_sha256sums_fails_on_tampered_byte(tmp_path, python_with_build):
     """A single flipped byte makes ``sha256sum -c`` fail non-zero."""
-    wheel, _, sums_file, _ = _stage_assets(tmp_path)
+    wheel, _, sums_file, _ = _stage_assets(tmp_path, python_with_build)
     stage = sums_file.parent
 
     blobs = bytearray(wheel.read_bytes())
@@ -243,11 +248,11 @@ def test_sbom_derives_from_constraints_not_pip_freeze():
     )
 
 
-def test_sbom_lists_exactly_the_pinned_set(tmp_path):
+def test_sbom_lists_exactly_the_pinned_set(tmp_path, python_with_build):
     """The SBOM component set equals the committed pins, name-for-name."""
     pinned = dict(_pinned_pairs(CONSTRAINTS_CONTENT))
 
-    _, _, _, sbom_file = _stage_assets(tmp_path)
+    _, _, _, sbom_file = _stage_assets(tmp_path, python_with_build)
     sbom = json.loads(sbom_file.read_text(encoding="utf-8"))
     assert sbom["bomFormat"] == "CycloneDX"
     assert sbom["specVersion"] == "1.5"
