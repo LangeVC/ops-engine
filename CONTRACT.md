@@ -515,6 +515,19 @@ GitHub-only attach. With a notes source (any of those four inputs) the body
 comparison and the refusal for a differing body stand (§ *Effect on existing
 releases*): the destination fails and nothing is written.
 
+**A selected destination requires only the pieces its manifest assigns to it
+(RA-005).** `--destination` narrows which destinations run; it does not widen
+what each one is asked for. A destination requires the `release.manifest`
+pieces whose `destinations` name it — a piece the manifest assigns to another
+destination (such as a Forgejo-built ZIP assigned to `forgejo:org/name`, or a
+GitHub-built wheel assigned to `github:org/name`) is neither demanded nor read
+back on the selected one, so a GitHub-alone run is not failed by a piece that
+belongs on Forgejo and vice versa. A declared `release.assets` file that the
+manifest does **not** name at all keeps its REA-014 rule: it is still required
+on every destination that reads its release back. The narrowing is applied
+only to a run that carries `--destination`; without it every declared
+destination is judged exactly as before, and the report schema is unchanged.
+
 **Report schema v1** (`ops-engine-release-attach-report/v1`) is printed to
 stdout as JSON, one run per invocation:
 

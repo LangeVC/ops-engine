@@ -433,6 +433,7 @@ class ReleaseHandler:
         asset_downloader: object = None,
         free_space_reader: object = None,
         changelog_url: str = "",
+        selected_only: bool = False,
     ) -> "PublicationReport":
         """Publish a built release to every destination resolved from config.
 
@@ -570,6 +571,14 @@ class ReleaseHandler:
         ``None`` unless a source is declared. The pull runs only when the
         repository declares ``release.forgejo_assets: pull`` (D4: off by
         default) and the GitHub release already carries the declared piece.
+
+        ``selected_only`` says the caller narrowed the run to a subset of the
+        destinations (``release_attach --destination``). A manifest piece the
+        manifest assigns only to a destination outside the run is then neither
+        demanded nor read back here (RA-005): the selected destination is asked
+        only for the pieces the manifest assigns to it. With the default
+        ``False`` every destination is judged exactly as the full run always
+        did, so the same fixture keeps its previous verdicts.
 
         Raises:
             ValueError: a supplied ``adapters`` list does not match the resolved
@@ -738,7 +747,7 @@ class ReleaseHandler:
             seen.add(label)
             _judge_manifest_pieces(
                 report, audit, tag_name, label, manifest, pieces, declared,
-                assets, artifacts, since, now,
+                assets, artifacts, since, now, selected_only=selected_only,
             )
             return True
 
@@ -2084,6 +2093,8 @@ def _judge_manifest_pieces(
     artifacts: list[tuple[str, bytes]],
     since: datetime,
     now: datetime,
+    *,
+    selected_only: bool = False,
 ) -> None:
     """Judge one destination's manifest pieces against the deadline.
 
@@ -2091,6 +2102,11 @@ def _judge_manifest_pieces(
     forgejo-produced piece is required at once, so a missing one fails the
     destination by name. A github-produced piece missing inside the deadline
     leaves the destination pending (D5), red only once the deadline passed.
+
+    ``selected_only`` is the ``--destination`` narrowing (RA-005): only then is
+    a declared file the manifest assigns to another destination skipped. A full
+    run judges every destination exactly as before, so the narrowing never
+    changes a run that did not ask for it.
     """
     attached = {
         asset.get("name"): asset
@@ -2098,6 +2114,18 @@ def _judge_manifest_pieces(
         if isinstance(asset, dict) and asset.get("name") is not None
     }
     requirements = {name: producer for name, producer in pieces}
+    # Every name the manifest assigns to some destination, rendered from the
+    # tag, considered only for a run narrowed with ``--destination``. A declared
+    # file that is one of these but not one of THIS destination's pieces is
+    # assigned to another destination, and a destination a narrowed run selects
+    # is asked only for what the manifest assigns to it (RA-005). A full run
+    # (``selected_only`` false) keeps its historic verdict, and a declared file
+    # the manifest does not name at all keeps its REA-014 read-back rule below.
+    manifest_names = (
+        {_render_asset_name(entry.name, tag_name) for entry in manifest.assets}
+        if selected_only
+        else set()
+    )
     problems: list[str] = []
     pending: list[str] = []
     entries: list[str] = []
@@ -2105,6 +2133,11 @@ def _judge_manifest_pieces(
     # not a manifest piece is still read back as before.
     for name in declared:
         if name in requirements:
+            continue
+        if name in manifest_names:
+            # A narrowed run selected this destination and the manifest assigns
+            # this piece to another one; it is neither demanded nor read back
+            # here (RA-005).
             continue
         existing = attached.get(name)
         if existing is None:

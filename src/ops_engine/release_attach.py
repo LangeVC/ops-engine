@@ -144,6 +144,12 @@ class AttachRequest:
     layer3_temp: Optional[tempfile.TemporaryDirectory] = field(
         default=None, repr=False, compare=False
     )
+    # True when ``--destination`` narrowed the run to a subset of the declared
+    # destinations. The engine then asks each selected destination only for the
+    # manifest pieces the manifest assigns to it (RA-005); a full run is judged
+    # exactly as before, so a fixture keeps the verdicts it had before the
+    # narrowing existed.
+    selected_only: bool = False
 
     def cleanup(self) -> None:
         """Remove the temporary narrowed directory, if one was made."""
@@ -272,6 +278,7 @@ def request_from_args(
         base_url=(env.get("FORGEJO_BASE_URL") or "").strip(),
         changelog_url=changelog_url,
         layer3_temp=layer3_temp,
+        selected_only=bool(selectors),
     )
 
 
@@ -531,6 +538,7 @@ async def run_attach(
     free_space_reader: object = None,
     base_url: str = "",
     changelog_url: str = "",
+    selected_only: bool = False,
 ) -> PublicationReport:
     """Run one attach and return the engine's publication report.
 
@@ -542,6 +550,8 @@ async def run_attach(
     ``free_space_reader`` are the REA-017 injection points; ``None`` lets the
     engine build the shipped HTTP collaborators. ``changelog_url`` is the link
     the engine composes into the body when the caller supplied no body file.
+    ``selected_only`` says ``--destination`` narrowed the run, so each selected
+    destination is judged only for the manifest pieces it is assigned (RA-005).
     """
     report = await ReleaseHandler.publish_release(
         config,
@@ -561,6 +571,7 @@ async def run_attach(
         free_space_reader=free_space_reader,
         base_url=base_url,
         changelog_url=changelog_url,
+        selected_only=selected_only,
     )
     _name_body_mismatch_remedies(
         report, changelog_url=changelog_url, release_body=release_body,
@@ -848,6 +859,7 @@ def main(
                 free_space_reader=free_space_reader,
                 base_url=request.base_url,
                 changelog_url=request.changelog_url,
+                selected_only=request.selected_only,
             )
         )
     except Exception as exc:  # noqa: BLE001 (a named failure, never a traceback)
