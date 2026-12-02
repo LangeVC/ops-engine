@@ -6,6 +6,7 @@
 
 - `--destination FORGE:REPO` selects the destinations a run resolves, credentials, publishes to and verifies, and is repeatable. Only the named declared destinations take part; the others are left untouched, so a run can carry one destination without any other. A selector that names no declared destination is a usage error that exits `2`, naming both the selector and the declared labels; without the option every declared destination is used.
 - Every destination supplies its own credential from the environment variable it declares (`credential_variable`), and the runner populates only the variables it holds. A GitHub runner needs no Forgejo credential for a GitHub release: passing `secrets.GITHUB_TOKEN` as `GH_MIRROR_TOKEN` with `contents: write` on the job is enough to publish to a GitHub destination, and selecting it with `--destination github:org/name` keeps Forgejo out of the run entirely.
+- An attach with **no notes source** (no `--notes-file`, no `--body-file`, no `--changelog-url` and no `forge_hosts`) no longer refuses a release the layover created. With nothing to compare the existing body against it does not compare: the body is **left untouched** (byte-identical to the layover's composed body, CHANGELOG link included), the declared files still missing are uploaded and the run exits `0`. An absent release is still created. With a notes source the body comparison and the refusal for a differing body stand.
 
 ## 3.7.4
 

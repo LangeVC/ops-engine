@@ -205,9 +205,16 @@ derived link:
   nor `--changelog-url` reaches it.
 
 With neither a declared `forge_hosts` entry nor `--changelog-url`, the command
-composes no link. If a release already exists with a different body, the
-command refuses and names both inputs that would settle the mismatch:
-`forge_hosts` in `.ops.yaml` and `--changelog-url`.
+composes no link.
+
+A run with **no notes source** — no `--notes-file`, no `--body-file`, no
+`--changelog-url` and no `forge_hosts` — has nothing to compare an existing
+release's body against, so it does not compare it; the existing body is
+left untouched, byte-identical to the body a layover composed, while the
+declared files still missing are uploaded and the run exits `0`. An absent
+release is still created. With a notes source the body comparison stands: a
+body that differs from the supplied notes fails the destination and nothing
+is written.
 
 ### Auto-Merge
 

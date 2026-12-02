@@ -504,6 +504,17 @@ The credentials come from the environment variables each destination declares
 is the repository root holding `.ops.yaml`; it is always passed to the engine,
 so `release.assets` is read and verified.
 
+**No notes source leaves an existing body alone (RA-004).** A run that supplies
+no notes source — no `--notes-file`, no `--body-file`, no `--changelog-url` and
+no `forge_hosts` in `.ops.yaml` — has nothing to compare an existing release's
+body against, so it does not compare it: an existing body is **left untouched**
+(byte-identical to whatever the destination already carries, such as the body a
+layover composed with its CHANGELOG link), the declared files still missing are
+uploaded, and the run exits `0`. An absent release is still created by such a
+GitHub-only attach. With a notes source (any of those four inputs) the body
+comparison and the refusal for a differing body stand (§ *Effect on existing
+releases*): the destination fails and nothing is written.
+
 **Report schema v1** (`ops-engine-release-attach-report/v1`) is printed to
 stdout as JSON, one run per invocation:
 
@@ -1336,6 +1347,12 @@ against the body this call writes, not the raw notes:
   difference — the same rule as the title and notes handling.
 - An existing release whose body already matches (the tag's CHANGELOG section is
   present) is left alone.
+- A run that supplies **no notes source** (no notes, no body and no CHANGELOG
+  link — see *No notes source leaves an existing body alone* above) does not
+  compare the body at all: the existing body is left untouched while the title
+  and the declared files are still judged and the missing files uploaded. With a
+  notes source the CHANGELOG-section rule above stands and a differing body
+  fails the destination with nothing written.
 - Attribution does not change those outcomes (D1): a release authored by
   another account is judged and converged the same way, while `publishers`
   still names the publisher. The only outcome specific to a foreign release is
