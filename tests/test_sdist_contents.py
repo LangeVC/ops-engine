@@ -92,10 +92,10 @@ def _clone_repo(tmp: Path) -> Path:
     return clone_root
 
 
-def _build_sdist_members(clone_root: Path) -> set[str]:
+def _build_sdist_members(clone_root: Path, python: str) -> set[str]:
     """Build the sdist in ``clone_root`` and return its member paths."""
     subprocess.run(
-        ["python3", "-m", "build", "--sdist"],
+        [python, "-m", "build", "--sdist"],
         cwd=clone_root,
         check=True,
         capture_output=True,
@@ -109,12 +109,12 @@ def _build_sdist_members(clone_root: Path) -> set[str]:
 
 
 @pytest.fixture(scope="module")
-def sdist_members() -> set[str]:
+def sdist_members(python_with_build: str) -> set[str]:
     """One shared build serves every assertion that only inspects contents."""
     tmp = Path(tempfile.mkdtemp(prefix="adp013-"))
     try:
         clone_root = _clone_repo(tmp)
-        return _build_sdist_members(clone_root)
+        return _build_sdist_members(clone_root, python_with_build)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -137,7 +137,9 @@ def _drop_allowlist(clone_root: Path) -> None:
     pyproject.write_text(new_text, encoding="utf-8")
 
 
-def test_sdist_is_an_allowlist_not_a_sweep(sdist_members: set[str]) -> None:
+def test_sdist_is_an_allowlist_not_a_sweep(
+    sdist_members: set[str], python_with_build: str
+) -> None:
     members = sdist_members
 
     top_level = {_top_entry(m) for m in members}
@@ -163,7 +165,7 @@ def test_sdist_is_an_allowlist_not_a_sweep(sdist_members: set[str]) -> None:
             capture_output=True,
         )
         _drop_allowlist(clone_root)
-        swept = _build_sdist_members(clone_root)
+        swept = _build_sdist_members(clone_root, python_with_build)
         swept_top = {_top_entry(m) for m in swept}
         assert "STRAY_LEAK.txt" in swept_top, (
             "dropping the allowlist must sweep a committed stray file into the "
