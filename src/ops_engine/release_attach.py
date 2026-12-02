@@ -8,9 +8,34 @@ A repository workflow builds its declared files and then runs one command:
 For every declared release destination it finds or creates the release,
 converges it to the intended state (REA-012), attaches the files (REA-013) and
 verifies the declared asset set by reading the release back (REA-014). The
-same argv works from a Forgejo runner and a GitHub runner: the runner supplies
-the credentials its workflow already holds, and the command resolves each
-destination from the same config the engine uses.
+command resolves each destination from the same config the engine uses, and
+each destination supplies its own credential: the runner populates only the
+variables it holds, and a destination whose variable is absent fails by name.
+A GitHub runner therefore needs no Forgejo credential.
+
+``--destination FORGE:REPO`` (repeatable) narrows a run to the named declared
+destinations, in the form the report's ``destination`` field uses
+(``forge:owner/name``). Only the selected destinations are resolved,
+credentialed, published to and verified; a selector that names no declared
+destination is a usage error that exits ``2``. Without the option every
+declared destination is used. On a GitHub runner, pass
+``secrets.GITHUB_TOKEN`` as ``GH_MIRROR_TOKEN``, grant ``contents: write`` on
+the job and select ``--destination github:org/name``; no Forgejo credential is
+set. A workflow step showing that is::
+
+    permissions:
+      contents: write
+    jobs:
+      attach:
+        runs-on: ubuntu-latest
+        steps:
+          - name: Attach release assets
+            env:
+              GH_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            run: |
+              ops-engine-release-attach --repo org/name --tag "$GITHUB_REF_NAME" \\
+                --artifacts dist --repo-dir . \\
+                --destination github:org/name
 
 ``--config`` is optional. A repository that declares its destinations, release
 block and ``release.assets`` in its own ``.ops.yaml`` needs no Layer-2 file:
@@ -25,14 +50,6 @@ a second publication path: it loads the layers the engine loads, passes
 ``repo_dir`` and ``audit`` so the declared-asset verification fires, and turns
 the returned :class:`PublicationReport` into the machine-readable report
 (schema v1) documented in CONTRACT.md.
-
-``--destination forge:repo`` (repeatable) narrows a run to the named
-destinations. Only those are resolved, credentialed, published to and
-verified: a run that names only its GitHub destination reads only that
-destination's variable and never constructs another forge's adapter. A
-selector that names no declared destination is a usage error (exit ``2``) that
-lists the selectors and the declared labels. Without the option every declared
-destination is used exactly as before.
 
 Exit codes (CONTRACT.md, "Release attach CLI"):
 
@@ -141,10 +158,10 @@ def request_from_args(
     """Resolve the command line into a request, refusing a named input error.
 
     The credentials come from the environment variables each destination
-    declares (``credential_variable``) — the same variable the shipped
-    workflow populates — so the same argv is correct on either runner. A
-    variable that names a secret is read by that name; ``environment`` is the
-    runner's environment (``os.environ`` by default).
+    declares (``credential_variable``); the runner populates only the ones it
+    holds, so a destination whose variable is absent fails by name. A variable
+    that names a secret is read by that name; ``environment`` is the runner's
+    environment (``os.environ`` by default).
 
     Without ``--config`` the command builds the minimal Layer-2 stand-in the
     engine needs — one repository entry named by ``--repo`` — and lets the

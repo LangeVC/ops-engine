@@ -442,14 +442,50 @@ its build (`console_scripts` entry point in `pyproject.toml`, module
 `ops_engine.release_attach`). It takes a tag and an artifact directory and, for
 every declared release destination, finds or creates the release, converges it
 (REA-012), attaches the files (REA-013) and verifies the declared asset set by
-reading the release back (REA-014). It works the same from a Forgejo runner and
-a GitHub runner: the argv does not name a forge, and each destination is
-resolved from the same Layer-2 + `.ops.yaml` merge the engine uses.
+reading the release back (REA-014). Each destination is resolved from the same
+Layer-2 + `.ops.yaml` merge the engine uses, and each supplies its own
+credential: the runner populates only the variables it holds, and a destination
+whose variable is absent fails by name. A GitHub runner therefore needs no
+Forgejo credential; it passes a token for its GitHub destination and selects
+that destination with `--destination`.
 
 ```text
 ops-engine-release-attach [--config config.yml] --repo org/name --tag v1.2.3 \
     --artifacts dist [--repo-dir .] [--name-template T] \
-    [--notes-file F] [--body-file F] [--ticket-prefix P ...]
+    [--notes-file F] [--body-file F] [--ticket-prefix P ...] \
+    [--destination FORGE:REPO ...]
+```
+
+`--destination FORGE:REPO` (repeatable) narrows a run to the named declared
+destinations, in the form the report's `destination` field uses
+(`forge:owner/name`, matching a destination declared in `.ops.yaml`). Only the
+selected destinations are resolved, credentialed, published to and verified;
+an unselected destination is never contacted. A selector that names no declared
+destination is a usage error that exits `2` and names both the selector and the
+declared labels. Without the option every declared destination is used exactly
+as before.
+
+On a GitHub runner the walkthrough below applies: the built-in
+`secrets.GITHUB_TOKEN` is passed as `GH_MIRROR_TOKEN` (the variable the GitHub
+destination declares), the job grants `contents: write` so the token may create
+the release and upload assets, and `--destination` selects only the GitHub
+destination. No Forgejo variable is set, so no Forgejo credential reaches the
+runner.
+
+```yaml
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attach release assets
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ops-engine-release-attach --repo org/name --tag "$GITHUB_REF_NAME" \
+            --artifacts dist --repo-dir . \
+            --destination github:org/name
 ```
 
 `--config` is optional. Without it the command builds the minimal Layer-2

@@ -160,7 +160,36 @@ attaches the built files and verifies the declared asset set:
 
 ```bash
 ops-engine-release-attach --repo org/name --tag vX.Y.Z --artifacts dist/ \
-  --notes-file notes.md
+  --notes-file notes.md [--destination FORGE:REPO ...]
+```
+
+Each destination supplies its own credential from the environment variable it
+declares (`credential_variable`); the runner populates only the variables it
+holds. Use `--destination FORGE:REPO` (repeatable) to narrow a run to the named
+declared destinations — for example `--destination github:org/name`. Only the
+selected destinations are resolved, credentialed, published to and verified. A
+selector that names no declared destination is a usage error that exits `2` and
+names both the selector and the declared labels. Without the option every
+declared destination is used.
+
+On a GitHub runner the built-in token is enough for a GitHub destination: pass
+`secrets.GITHUB_TOKEN` as `GH_MIRROR_TOKEN`, grant `contents: write` on the
+job and select the destination. No Forgejo credential is set or read:
+
+```yaml
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attach release assets
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ops-engine-release-attach --repo org/name --tag "$GITHUB_REF_NAME" \
+            --artifacts dist --repo-dir . \
+            --destination github:org/name
 ```
 
 The composed release body carries a CHANGELOG link. That link is derived from

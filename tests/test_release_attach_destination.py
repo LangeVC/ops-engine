@@ -23,16 +23,28 @@ no declared destination exits 2 with the usage report naming the selector and
 the declared labels; schema ``ops-engine-release-attach-report/v1`` is
 unchanged and lists only the selected destinations.
 
+RA-002 pins the three texts that describe the command (CONTRACT.md, README.md
+and the module docstring): each names ``--destination FORGE:REPO`` with the
+exit-2 case, shows the GitHub-runner example with the built-in token and
+``contents: write``, and no longer claims the command works the same from every
+runner. The CONTRACT.md example is parsed and its options and environment
+variables are checked against the argparse parser.
+
 The fake destinations are ``httpx`` transports behind the real adapters, as in
 ``tests/test_release_attach_cli.py``.
 """
 
 import hashlib
 import json
+import re
+import shlex
 import socket
+from pathlib import Path
 
 import httpx
+import yaml
 
+import ops_engine.release_attach as release_attach
 from ops_engine.adapters.forgejo_adapter import ForgejoAdapter
 from ops_engine.adapters.github_adapter import GithubAdapter
 from ops_engine.release_attach import (
@@ -41,6 +53,14 @@ from ops_engine.release_attach import (
     request_from_args,
     _parser,
 )
+
+ROOT = Path(__file__).resolve().parent.parent
+CONTRACT_TEXT = (ROOT / "CONTRACT.md").read_text(encoding="utf-8")
+README_TEXT = (ROOT / "README.md").read_text(encoding="utf-8")
+
+# Token prefixes a careless example could paste; the added text must name the
+# variable only, so none may appear.
+TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-")
 
 REPO = "capacium/capacium"
 FORGEJO_REPO = "capacium/capacium"
@@ -401,3 +421,179 @@ def test_the_credential_lookup_reads_only_the_selected_destination(
         assert set(request.credentials) == {"GH_MIRROR_TOKEN"}
     finally:
         request.cleanup()
+
+
+# --- RA-002: the three texts name what each runner supplies -----------------
+
+
+def _contract_section() -> str:
+    """The ``## Release attach CLI`` section of CONTRACT.md."""
+    match = re.search(
+        r"^## Release attach CLI\n(.*?)(?=^## |\Z)", CONTRACT_TEXT, re.S | re.M
+    )
+    assert match, "CONTRACT.md has no '## Release attach CLI' section"
+    return match.group(1)
+
+
+def _readme_section() -> str:
+    """The ``### Release Attach CLI`` section of README.md."""
+    match = re.search(
+        r"^### Release Attach CLI\n(.*?)(?=^### |\Z)", README_TEXT, re.S | re.M
+    )
+    assert match, "README.md has no '### Release Attach CLI' section"
+    return match.group(1)
+
+
+def _docstring() -> str:
+    return release_attach.__doc__ or ""
+
+
+def _fenced_blocks(text: str, language: str) -> list[str]:
+    return re.findall(
+        r"^```%s\n(.*?)^```" % re.escape(language), text, re.S | re.M
+    )
+
+
+def _option_flags() -> set[str]:
+    """Every ``--option`` the release_attach parser accepts."""
+    return {
+        option
+        for action in _parser()._actions
+        for option in action.option_strings
+        if option.startswith("--")
+    }
+
+
+def _parser_environment_variables() -> set[str]:
+    """The environment variables the module reads for a run's credentials.
+
+    ``request_from_args`` copies ``FORGEJO_BASE_URL`` from the environment and
+    the credential lookup reads every declared ``credential_variable``. The
+    names the docs may use are read from the module source (for the fixed
+    variable) and the repository's own ``.ops.yaml`` (for the declared
+    credential variables), not restated, so a rename in either shows up here.
+    """
+    source = Path(release_attach.__file__).read_text(encoding="utf-8")
+    names = set(re.findall(r'env\.get\(\s*["\']([A-Z][A-Z0-9_]*)["\']', source))
+    declared = yaml.safe_load((ROOT / ".ops.yaml").read_text(encoding="utf-8"))
+    for destination in declared.get("destinations") or []:
+        variable = destination.get("credential_variable")
+        if variable:
+            names.add(variable)
+    return names
+
+
+def test_the_three_texts_name_destination_form_and_the_exit_two_case():
+    """Criterion 1: every text names ``--destination`` with its form and the
+    exit code 2 case."""
+    for name, text in (
+        ("CONTRACT.md", _contract_section()),
+        ("README.md", _readme_section()),
+        ("release_attach.py docstring", _docstring()),
+    ):
+        assert "--destination" in text, name
+        assert "FORGE:REPO" in text, name
+        assert re.search(r"exits?\s+(code\s+)?`*2", text), name
+
+
+def test_the_three_texts_drop_the_same_from_every_runner_claim():
+    """Criterion 1: no text still claims the command works the same from a
+    Forgejo runner and a GitHub runner for every destination."""
+    forbidden = (
+        "It works the same from a Forgejo runner and",
+        "same argv works from a Forgejo runner and a GitHub runner",
+        "works from a Forgejo runner and a GitHub runner for every destination",
+    )
+    for name, text in (
+        ("CONTRACT.md", _contract_section()),
+        ("README.md", _readme_section()),
+        ("release_attach.py docstring", _docstring()),
+    ):
+        for sentence in forbidden:
+            assert sentence not in text, (name, sentence)
+
+
+def test_the_three_texts_show_the_github_runner_example():
+    """Criterion 1: the GitHub-runner example passes the built-in token as
+    ``GH_MIRROR_TOKEN`` and grants ``contents: write``."""
+    for name, text in (
+        ("CONTRACT.md", _contract_section()),
+        ("README.md", _readme_section()),
+        ("release_attach.py docstring", _docstring()),
+    ):
+        assert "GH_MIRROR_TOKEN" in text, name
+        assert re.search(r"secrets\.GITHUB_TOKEN", text), name
+        assert re.search(r"permissions:", text), name
+        assert re.search(r"contents:\s*write", text), name
+
+
+def test_the_contract_example_parses_against_the_argparse_parser():
+    """Criterion 2: the example in CONTRACT.md parses and every option it uses
+    and every environment variable it sets is one the code knows by that name.
+
+    The example is read from the document, not restated here: an option or a
+    variable the parser does not define fails this test instead of shipping as
+    a stale instruction.
+    """
+    blocks = _fenced_blocks(_contract_section(), "yaml")
+    assert blocks, "the Release attach CLI section carries no ```yaml example"
+    example = yaml.safe_load(blocks[0])
+    assert example["permissions"]["contents"] == "write"
+
+    steps = [
+        step
+        for job in example["jobs"].values()
+        for step in job["steps"]
+    ]
+    variables: set[str] = set()
+    used_options: set[str] = set()
+    for step in steps:
+        variables.update((step.get("env") or {}).keys())
+        command = step.get("run") or ""
+        if "ops-engine-release-attach" not in command:
+            continue
+        argv = shlex.split(command)
+        # Drop the program name and the shell variable expansion that stands
+        # for the tag; argparse only needs the option names to be known.
+        for token in argv[1:]:
+            if token.startswith("--"):
+                used_options.add(token)
+
+    known_options = _option_flags()
+    assert used_options, "the example passes no option to the command"
+    unknown = used_options - known_options
+    assert not unknown, f"CONTRACT.md example uses unknown options {sorted(unknown)}"
+
+    known_variables = _parser_environment_variables()
+    unknown_variables = variables - known_variables
+    assert not unknown_variables, (
+        "CONTRACT.md example sets environment variables the code never reads: "
+        f"{sorted(unknown_variables)} (known: {sorted(known_variables)})"
+    )
+
+    # The example is also a runnable argv for the parser: an unknown option
+    # would make this raise SystemExit(2).
+    _parser().parse_args(
+        [
+            "--repo",
+            "org/name",
+            "--tag",
+            "v1.2.3",
+            "--artifacts",
+            "dist",
+            "--destination",
+            "github:org/name",
+        ]
+    )
+
+
+def test_the_added_text_names_variables_not_secret_values():
+    """Criterion 3: the added text carries no secret value, token prefix or
+    account name — only variable names."""
+    added = "\n".join(
+        (_contract_section(), _readme_section(), _docstring())
+    )
+    for prefix in TOKEN_PREFIXES:
+        assert prefix not in added, prefix
+    for account in ("LangeVC", "langevc", "Capacium", "capacium"):
+        assert account not in added, account
