@@ -25,7 +25,22 @@ ROOT = Path(__file__).resolve().parent.parent
 GATE = ROOT / "scripts" / "release_notes_audience_gate.py"
 VERSION_SYNC = ROOT / "scripts" / "version-sync.py"
 CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+# The release whose notes this file guards. It is historical: the section
+# stays in the changelog after later releases, so the tests that inspect the
+# ``## 3.6.2`` section keep naming it.
 VERSION = "3.6.2"
+
+# The version the repository declares today. The release-wide checks (the
+# version-sync gate, the tag, the readme badge, the newest heading) follow the
+# declaration instead of pinning the release above, so they hold at every
+# release without editing this file.
+DECLARED_VERSION = re.search(
+    r'^version\s*=\s*"([^"]+)"',
+    (ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+    re.M,
+).group(1)
+
 PROGRAMME_PREFIX = "OE"
 MAX_NOTES_CHARS = 1500
 MAX_SECTIONS = 3
@@ -65,11 +80,11 @@ def _version_sync(*args: str):
 def test_version_sync_check_passes_at_the_release_version():
     result = _version_sync("check")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert VERSION in result.stdout
+    assert DECLARED_VERSION in result.stdout
 
 
 def test_the_release_tag_matches_the_declared_version():
-    result = _version_sync("check-tag", "v%s" % VERSION)
+    result = _version_sync("check-tag", "v%s" % DECLARED_VERSION)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -114,7 +129,7 @@ def test_pyproject_and_the_newest_changelog_heading_agree_on_the_version():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     declared = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M).group(1)
     newest = re.search(r"^##\s+v?(\d+\.\d+\.\d+\S*)", CHANGELOG, re.M).group(1)
-    assert declared == newest == VERSION
+    assert declared == newest == DECLARED_VERSION
 
 
 def test_the_missing_section_is_refused_by_name():
@@ -130,7 +145,7 @@ def test_the_readme_version_badge_follows_the_declared_version():
     badge = re.search(r'badge/version-([^-"]+)-[a-z]+\.svg" alt="Version ([^"]+)"', readme)
     assert badge, "README.md carries no version badge"
     assert badge.group(1) == badge.group(2) == declared
-    assert declared == VERSION
+    assert declared == DECLARED_VERSION
 
 
 def test_the_readme_names_the_public_mirror():
@@ -138,7 +153,12 @@ def test_the_readme_names_the_public_mirror():
     assert "git.langevc.com/langevc/ops-engine" in readme
     assert re.search(r"GitHub repository is a mirror", readme)
     assert "github.com/LangeVC/ops-engine" in readme
-    assert re.search(r"3\.6\.2[^\n]*\bmirror\b|\bmirror\b[^\n]*3\.6\.2", readme)
+    # The provenance statement names the release it describes next to the
+    # mirror. It moves on with each release, so it must name a version, not
+    # this file's historical 3.6.2.
+    assert re.search(
+        r"\d+\.\d+\.\d+[^\n]*\bmirror\b|\bmirror\b[^\n]*\d+\.\d+\.\d+", readme
+    )
 
 
 def test_the_release_title_policy_matches_the_title_the_workflow_renders():
