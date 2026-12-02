@@ -1,6 +1,64 @@
 """Shared test fixtures for ops-engine."""
 
+import subprocess
+import sys
+
 import pytest
+
+# The build set the release workflow provisions before it builds the artifacts
+# (.forgejo/workflows/forgejo-release.yml, the RELEASE_VENV block): `build`,
+# and hatchling pinned to the version pyproject.toml's [build-system] requires.
+BUILD_PINS = ("build", "hatchling==1.32.0")
+
+
+def _run_step(description: str, argv: list[str]) -> subprocess.CompletedProcess:
+    """Run one provisioning step, naming it if it fails.
+
+    A fixture that cannot provision a builder must make the test ERROR with the
+    failed step in the message rather than skip: an environment that cannot
+    build the artifact cannot verify the artifact either.
+    """
+    result = subprocess.run(argv, capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(
+            f"builder provisioning failed at step {description!r} "
+            f"(exit {result.returncode}): {detail}"
+        )
+    return result
+
+
+def _interpreter_imports_build(python: str) -> bool:
+    probe = subprocess.run(
+        [python, "-c", "import build"],
+        capture_output=True,
+        text=True,
+    )
+    return probe.returncode == 0
+
+
+@pytest.fixture(scope="session")
+def python_with_build(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """A Python able to run ``-m build`` for the artifact tests.
+
+    Prefers the interpreter running the suite when ``build`` already imports.
+    Otherwise it provisions the pinned build set into a throwaway venv under
+    ``tmp_path_factory`` — never inside the repository tree or a build clone,
+    where the venv would be swept into the artifact (REL-008).
+    """
+    if _interpreter_imports_build(sys.executable):
+        return sys.executable
+
+    venv_dir = tmp_path_factory.mktemp("build-venv")
+    _run_step("create venv", [sys.executable, "-m", "venv", str(venv_dir)])
+
+    venv_python = str(venv_dir / "bin" / "python")
+    _run_step(
+        f"install {' '.join(BUILD_PINS)}",
+        [venv_python, "-m", "pip", "install", "--quiet", *BUILD_PINS],
+    )
+    _run_step("verify the provisioned interpreter runs -m build", [venv_python, "-m", "build", "--version"])
+    return venv_python
 
 
 @pytest.fixture
