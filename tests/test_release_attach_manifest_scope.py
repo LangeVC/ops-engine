@@ -19,7 +19,10 @@ required — the wheel absent past the deadline fails by name — while a piece
 whose destinations all lie outside this run is not demanded. A declared file
 with no manifest entry keeps its REA-014 rule, a run without
 ``--destination`` judges both destinations exactly as before, and the report
-schema v1 is unchanged.
+schema v1 is unchanged. That last clause is guarded explicitly: with no
+selector both destinations are judged as on the base, so the GitHub
+destination still fails naming the ZIP. The narrowing is a request, and the
+engine honours it only when the request carries ``--destination``.
 
 The fake destination is an ``httpx`` transport behind the real GitHub adapter,
 the same shape ``tests/test_release_attach_body.py`` uses.
@@ -31,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
+from ops_engine.adapters.forgejo_adapter import ForgejoAdapter
 from ops_engine.adapters.github_adapter import GithubAdapter
 from ops_engine.release_attach import SCHEMA, main
 
@@ -253,6 +257,17 @@ def _github(dest: FakeDestination) -> GithubAdapter:
     return adapter
 
 
+def _forgejo(dest: FakeDestination) -> ForgejoAdapter:
+    adapter = ForgejoAdapter(
+        base_url="https://forge.invalid", token="t", webhook_secret="s"
+    )
+    adapter._client = httpx.AsyncClient(
+        base_url="https://forge.invalid/api/v1",
+        transport=httpx.MockTransport(dest.handler),
+    )
+    return adapter
+
+
 def _entry(payload: dict, label: str) -> dict:
     return next(e for e in payload["destinations"] if e["destination"] == label)
 
@@ -325,3 +340,37 @@ def test_the_github_assigned_wheel_is_still_required_by_name(
     assert entry["failure"] is not None
     assert WHEEL_NAME in entry["failure"]
     assert ZIP_NAME not in entry["failure"]
+
+
+def test_a_run_without_destination_judges_both_destinations_as_before(
+    tmp_path, monkeypatch, capsys
+):
+    """Criterion 2: ``--destination`` narrows WHICH destinations run, never what
+    they are asked for. Without the option both declared destinations run and
+    are judged exactly as they were before RA-005: the GitHub destination is
+    still asked for the declared ZIP the manifest assigns to Forgejo, so it
+    fails by that name. The narrowing must not leak into a full run.
+
+    This is the guard for the defect the original skip introduced: an
+    unconditional manifest-name skip made the GitHub destination converge in
+    this exact fixture without ``--destination``, which the criterion forbids.
+    """
+    _environment(monkeypatch)
+    _write_repo(tmp_path)
+    _artifacts(tmp_path, [WHEEL_NAME])
+    forgejo = FakeDestination(created_at=_minutes_ago(5))
+    github = FakeDestination(created_at=_minutes_ago(5))
+
+    code = main(
+        _argv(tmp_path),
+        adapters=[_forgejo(forgejo), _github(github)],
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 1, payload
+    assert payload["ok"] is False
+    for label in (f"forgejo:{FORGEJO_REPO}", f"github:{GITHUB_REPO}"):
+        entry = _entry(payload, label)
+        assert entry["outcome"] == "failed", entry
+        assert entry["failure"] is not None
+        assert ZIP_NAME in entry["failure"]
