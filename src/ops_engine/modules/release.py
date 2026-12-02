@@ -2098,6 +2098,14 @@ def _judge_manifest_pieces(
         if isinstance(asset, dict) and asset.get("name") is not None
     }
     requirements = {name: producer for name, producer in pieces}
+    # Every name the manifest assigns to some destination, rendered from the
+    # tag. A declared file that is one of these but not one of THIS destination's
+    # pieces is assigned to another destination, and a destination is asked only
+    # for what the manifest assigns to it (RA-005). A declared file the manifest
+    # does not name at all keeps its REA-014 read-back rule below.
+    manifest_names = {
+        _render_asset_name(entry.name, tag_name) for entry in manifest.assets
+    }
     problems: list[str] = []
     pending: list[str] = []
     entries: list[str] = []
@@ -2105,6 +2113,11 @@ def _judge_manifest_pieces(
     # not a manifest piece is still read back as before.
     for name in declared:
         if name in requirements:
+            continue
+        if name in manifest_names:
+            # The manifest assigns this piece to another destination; this
+            # destination does not require it, so it is neither demanded nor
+            # read back here (RA-005).
             continue
         existing = attached.get(name)
         if existing is None:
