@@ -24,7 +24,9 @@ upload is stored by the "concurrent attacher" inside the upload call itself,
 so the listing really did happen before the file appeared.
 """
 
+import ast
 import hashlib
+import inspect
 import json
 from collections import Counter
 
@@ -33,6 +35,7 @@ import pytest
 
 from ops_engine.adapters.github_adapter import GithubAdapter
 from ops_engine.config_loader import OpsEngineConfig
+from ops_engine.modules import release as release_module
 from ops_engine.modules.release import ReleaseHandler
 
 REPO = "langevc/ops-engine"
@@ -236,3 +239,98 @@ async def test_a_concurrent_attacher_storing_the_same_file_converges(tmp_path):
     assert not any(method == "DELETE" for method, _ in dest.calls)
     assert len(audit) == 1 and "result=supplemented" in audit[0]
     assert WHEEL in audit[0]
+    # The stored wheel is the concurrent attacher's object, untouched.
+    assert dest.stored_by_run == [] and dest.writes() == []
+
+
+# --- Criterion 2: another digest still fails, storage untouched -------------
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_with_another_digest_fails_naming_the_file(tmp_path):
+    """The concurrent attacher stored the wheel's name with OTHER bytes. The
+    duplicate answer must not converge: the destination fails, the message
+    names the file, and the stored asset is neither overwritten nor deleted.
+    """
+    other = b"other bytes of a stale upload\n"
+    dest = RacingDestination(
+        stored={SUMS: CONTENT[SUMS]}, race={WHEEL: other}
+    )
+
+    report, audit = await _publish(dest, tmp_path)
+
+    assert report.failed == [LABEL]
+    assert report.partial is True
+    assert report.supplemented == []
+    detail = report.failure_details[LABEL]
+    assert WHEEL in detail
+    # The stored object is the concurrent attacher's and was not replaced.
+    assert dest.asset(WHEEL)["digest"] == _digest(other)
+    assert Counter(dest.stored_names()) == Counter({WHEEL: 1, SUMS: 1})
+    assert not any(method == "DELETE" for method, _ in dest.calls)
+    assert not any(method == "PATCH" for method, _ in dest.calls)
+    assert dest.stored_by_run == []
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_whose_relisting_lacks_the_name_fails_naming_the_file(
+    tmp_path,
+):
+    """The duplicate answer does not store the file (it vanished, or the
+    listing cannot see it): the name is absent after the re-listing, so the
+    destination fails naming the file instead of claiming convergence."""
+    dest = RacingDestination(
+        stored={SUMS: CONTENT[SUMS]}, race={WHEEL: CONTENT[WHEEL]},
+        store_raced=False,
+    )
+
+    report, audit = await _publish(dest, tmp_path)
+
+    assert report.failed == [LABEL]
+    assert report.partial is True
+    assert WHEEL in report.failure_details[LABEL]
+    assert WHEEL not in dest.stored_names()
+    assert dest.stored_by_run == []
+    assert not any(method == "DELETE" for method, _ in dest.calls)
+
+
+# --- Criterion 3: one converging helper owns every upload ------------------
+
+
+def test_every_upload_of_release_assets_goes_through_one_helper():
+    """Every ``upload_release_asset`` call in modules/release.py comes from a
+    single helper, and no other function calls the adapter's upload.
+
+    The AST is read, not grepped: a call is a node whose function is an
+    attribute named ``upload_release_asset``. All of them must sit in one
+    function; every other function that uploads goes through that one.
+    """
+    source = inspect.getsource(release_module)
+    tree = ast.parse(source)
+
+    # name of the function enclosing each call, in module order
+    callers: list[str] = []
+
+    def _walk(node, enclosing: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            child_enclosing = enclosing
+            if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                child_enclosing = child.name
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "upload_release_asset"
+            ):
+                callers.append(enclosing)
+            _walk(child, child_enclosing)
+
+    _walk(tree, "<module>")
+
+    assert callers, "no upload_release_asset call found; the AST walk is wrong"
+    unique = sorted(set(callers))
+    assert len(unique) == 1, (
+        "upload_release_asset is called from more than one function: "
+        f"{unique}; every upload must go through the one converging helper"
+    )
