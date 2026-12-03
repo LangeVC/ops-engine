@@ -113,15 +113,25 @@ class RacingDestination:
         self.stored_by_race: list[str] = []
         self.stored_by_run: list[str] = []
         for name, data in (stored or {}).items():
-            self._attach(name, data)
+            self._attach(name, data, by_initial=True)
 
     def _asset_object(self, name: str, data: bytes) -> dict:
         return {"name": name, "size": len(data), "digest": _digest(data)}
 
-    def _attach(self, name: str, data: bytes, *, by_race: bool = False) -> None:
+    def _attach(
+        self,
+        name: str,
+        data: bytes,
+        *,
+        by_race: bool = False,
+        by_initial: bool = False,
+    ) -> None:
         asset = self._asset_object(name, data)
         self._assets[name] = asset
         self.release["assets"] = [*self.release["assets"], asset]
+        if by_initial:
+            # Held before the attach; not stored by anyone during this run.
+            return
         (self.stored_by_race if by_race else self.stored_by_run).append(name)
 
     def asset(self, name: str) -> dict:
@@ -239,8 +249,12 @@ async def test_a_concurrent_attacher_storing_the_same_file_converges(tmp_path):
     assert not any(method == "DELETE" for method, _ in dest.calls)
     assert len(audit) == 1 and "result=supplemented" in audit[0]
     assert WHEEL in audit[0]
-    # The stored wheel is the concurrent attacher's object, untouched.
-    assert dest.stored_by_run == [] and dest.writes() == []
+    # The stored wheel is the concurrent attacher's object, untouched: the only
+    # write this run issued is the upload attempt that was answered 422.
+    assert dest.stored_by_run == []
+    assert dest.writes() == [
+        ("POST", f"/repos/{REPO}/releases/{RELEASE_ID}/assets")
+    ]
 
 
 # --- Criterion 2: another digest still fails, storage untouched -------------
