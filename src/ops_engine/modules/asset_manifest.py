@@ -21,15 +21,15 @@ already wrote and read back.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 
 import httpx
 
 from ops_engine.config_loader import AssetManifest
 
+
 # The release object's own creation time is the clock the pending deadline runs
 # from. Destinations render it as ISO-8601, GitHub with a trailing ``Z``.
-def parse_timestamp(value: object) -> Optional[datetime]:
+def parse_timestamp(value: object) -> datetime | None:
     """Parse a destination's ISO-8601 timestamp, or return None.
 
     The result is always timezone-aware: a value without a zone is taken as
@@ -49,11 +49,11 @@ def parse_timestamp(value: object) -> Optional[datetime]:
 
 def version_of(tag_name: str) -> str:
     """The version form of a tag: ``v3.5.1`` -> ``3.5.1``."""
-    return tag_name[1:] if tag_name.startswith("v") else tag_name
+    return tag_name.removeprefix("v")
 
 
 def deadline_passed(
-    since: datetime, deadline_minutes: int, now: Optional[datetime] = None
+    since: datetime, deadline_minutes: int, now: datetime | None = None
 ) -> bool:
     """True when ``since`` is at least ``deadline_minutes`` before ``now``."""
     now = now or datetime.now(timezone.utc)
@@ -75,7 +75,7 @@ class Piece:
     name: str
     producer: str
     since: datetime
-    channel: Optional[str] = None
+    channel: str | None = None
     red: bool = False
 
     def as_text(self) -> str:
@@ -106,9 +106,9 @@ async def evaluate_channels(
     tag_name: str,
     *,
     reader: object = None,
-    since: Optional[datetime] = None,
-    now: Optional[datetime] = None,
-    unsatisfied: Optional[list[str]] = None,
+    since: datetime | None = None,
+    now: datetime | None = None,
+    unsatisfied: list[str] | None = None,
 ) -> ChannelVerdict:
     """Judge the manifest's channels read-only against the deadline.
 
@@ -164,12 +164,12 @@ class HttpxChannelReader:
     a release.
     """
 
-    def __init__(self, client: Optional[httpx.AsyncClient] = None) -> None:
+    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._client = client
 
     async def present_at(
         self, channel: str, name: str, version: str
-    ) -> Optional[bool]:
+    ) -> bool | None:
         if channel == "winget":
             return None
         if self._client is not None:
@@ -183,7 +183,7 @@ class HttpxChannelReader:
         channel: str,
         name: str,
         version: str,
-    ) -> Optional[bool]:
+    ) -> bool | None:
         try:
             if channel == "pypi":
                 response = await client.get(f"https://pypi.org/pypi/{name}/json")
