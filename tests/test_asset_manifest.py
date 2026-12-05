@@ -795,30 +795,19 @@ async def test_an_index_only_image_is_present_with_the_3_8_1_header():
     assert await reader.present_at("ghcr", "capacium/cap", "1.1.11") is True
     assert seen
 
-    # The 3.8.0 header, for contrast: the same index tag is absent.
-    def manifest_only(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/token":
-            return httpx.Response(200, json={"token": "anon"})
-        if "/manifests/" in request.url.path:
-            return httpx.Response(
-                404,
-                json={
-                    "errors": [
-                        {
-                            "code": "MANIFEST_UNKNOWN",
-                            "message": (
-                                "OCI index found, but Accept header "
-                                "does not support OCI indexes"
-                            ),
-                        }
-                    ]
-                },
-            )
-        return httpx.Response(404, json={"message": "not found"})
-
-    old_client = httpx.AsyncClient(transport=httpx.MockTransport(manifest_only))
-    old_reader = asset_manifest.HttpxChannelReader(client=old_client)
-    assert await old_reader.present_at("ghcr", "capacium/cap", "1.1.11") is False
+    # The registry still serves the tag only when both index media types are
+    # offered: a request naming just the image manifest types gets 404.
+    old_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    old_header = (
+        "application/vnd.oci.image.manifest.v1+json, "
+        "application/vnd.docker.distribution.manifest.v2+json"
+    )
+    response = await old_client.get(
+        "https://ghcr.io/v2/capacium/cap/manifests/1.1.11",
+        headers={"Accept": old_header},
+    )
+    assert response.status_code == 404
+    assert response.json()["errors"][0]["code"] == "MANIFEST_UNKNOWN"
 
 
 # --- Regression: 404 absent, any other non-200 unknown ----------------------
