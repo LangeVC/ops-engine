@@ -1,55 +1,55 @@
 {
-  "candidate_sha": "7b6b9aa71aaa50d4d492dc48e009ad40344dc662",
-  "result": "green",
-  "runs": [
-    {
-      "name": "run1",
-      "ok": true
-    },
-    {
-      "name": "run2",
-      "ok": true
-    },
-    {
-      "name": "run3",
-      "ok": true
-    },
-    {
-      "name": "layover-first",
-      "ok": true
-    },
-    {
-      "name": "workflow-first",
-      "ok": true
-    },
-    {
-      "name": "concurrent",
-      "ok": true
-    },
-    {
-      "name": "webhook-redelivery",
-      "ok": true
-    },
-    {
-      "name": "softprops-precreated",
-      "ok": true
-    },
-    {
-      "name": "runner-attach",
-      "ok": true
-    },
-    {
-      "name": "declared-template",
-      "ok": true
-    },
-    {
-      "name": "base-3.7.4",
-      "ok": false,
-      "expected": "red",
-      "names": "the real 'Release (GitHub)' run of v0.9.1 on ops_engine-3.7.4-py3-none-any.whl concluded failure: destination 'github':LangeVC/release-e2e has no credential; variable 'GH_MIRROR_TOKEN' not found in supplied credentials"
-    }
-  ],
-  "engine": "ops-engine 3.8.0 wheel built from 7b6b9aa (sha256 9b19a926206ee3f4e8d4b4ef1ef64e3d0070e6e617cc18f420fe5554c50eb796)",
-  "harness": "release-e2e main 0079f81, runs 1 to 3 each with the six REA-021 orderings and the real 'Release (GitHub)' run gate (GitHub runs 47234613147, 47234959210, 47235262638), declared-template run alone, negative control on the 3.7.4 wheel (GitHub run 47244176722); live on both forges",
-  "produced_at": "2026-12-04T01:50:00Z"
+ "candidate_sha": "0f6fb3417405e3aa7e820330498b23983722192d",
+ "result": "green",
+ "runs": [
+  {
+   "name": "run1",
+   "ok": true
+  },
+  {
+   "name": "run2",
+   "ok": true
+  },
+  {
+   "name": "run3",
+   "ok": true
+  },
+  {
+   "name": "layover-first",
+   "ok": true
+  },
+  {
+   "name": "workflow-first",
+   "ok": true
+  },
+  {
+   "name": "concurrent",
+   "ok": true
+  },
+  {
+   "name": "webhook-redelivery",
+   "ok": true
+  },
+  {
+   "name": "softprops-precreated",
+   "ok": true
+  },
+  {
+   "name": "runner-attach",
+   "ok": true
+  },
+  {
+   "name": "declared-template",
+   "ok": true
+  },
+  {
+   "name": "base-3.7.4",
+   "ok": false,
+   "expected": "red",
+   "names": "the real 'Release (GitHub)' run of v0.9.1 on ops_engine-3.7.4-py3-none-any.whl concluded failure: destination 'github':LangeVC/release-e2e has no credential; variable 'GH_MIRROR_TOKEN' not found in supplied credentials"
+  }
+ ],
+ "engine": "ops-engine 3.8.1 wheel built from 0f6fb34 (sha256 d7218508317d069c59b26ebf22b0c7442486ad4ee485c8a4e8da4ca6f48121e5)",
+ "harness": "release-e2e main 96e511a, runs 1 to 3 each with the six REA-021 orderings and the real 'Release (GitHub)' run gate (GitHub runs 47654707313, 47654933018, 47655350416; run 3 was repeated once after its first attempt failed in webhook-redelivery on a GitHub 422 upload answer, recorded in the finding), declared-template run alone, negative control on the 3.7.4 wheel (GitHub run 47655481701); live on both forges",
+ "produced_at": "2026-12-06T14:00:00Z"
 }
