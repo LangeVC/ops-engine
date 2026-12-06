@@ -37,6 +37,7 @@ import pytest
 from ops_engine.adapters.forgejo_adapter import ForgejoAdapter
 from ops_engine.adapters.github_adapter import GithubAdapter
 from ops_engine.config_loader import OpsEngineConfig, OpsYamlError
+from ops_engine.modules import asset_manifest
 from ops_engine.modules.release import ReleaseHandler
 
 REPO = "langevc/ops-engine"
@@ -733,6 +734,101 @@ async def test_the_default_channel_reader_only_issues_reads():
     assert await reader.present_at("pypi", "ops-engine", VERSION) is True
     assert await reader.present_at("ghcr", "langevc/engine", VERSION) is True
     assert seen and all(method == "GET" for method, _ in seen)
+
+
+def _index_handler(accepted: tuple[str, ...]):
+    """ghcr as a multi-arch tag answers it: 200 for an index Accept, 404 otherwise.
+
+    A tag published as an OCI image index (or a Docker manifest list) is only
+    served to a client whose Accept header names the index media type; the
+    manifest-only 3.8.0 header gets MANIFEST_UNKNOWN. Every other media type
+    in the header is accepted as well, so the test fails on a header that
+    carries the index type only by dropping the familiar manifest types.
+    """
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"token": "anon"})
+        if "/manifests/" in request.url.path:
+            header = request.headers.get("Accept", "")
+            seen.append(header)
+            offered = {part.strip() for part in header.split(",")}
+            if not all(kind in offered for kind in accepted):
+                return httpx.Response(
+                    404,
+                    json={
+                        "errors": [
+                            {
+                                "code": "MANIFEST_UNKNOWN",
+                                "message": (
+                                    "OCI index found, but Accept header "
+                                    "does not support OCI indexes"
+                                ),
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"schemaVersion": 2})
+        return httpx.Response(404, json={"message": "not found"})
+
+    return handler, seen
+
+
+# --- RA-401: an index-only image is present, not absent ---------------------
+
+
+@pytest.mark.asyncio
+async def test_an_index_only_image_is_present_with_the_3_8_1_header():
+    """Criterion 1: a tag served only as an OCI image index is present once the
+    Accept header names the index type; against the 3.8.0 header the same tag
+    is 404 and the probe reports it absent. Both index media types are needed
+    because ghcr may answer with either."""
+    accepted = (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    )
+    handler, seen = _index_handler(accepted)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    reader = asset_manifest.HttpxChannelReader(client=client)
+
+    assert await reader.present_at("ghcr", "capacium/cap", "1.1.11") is True
+    assert seen
+
+    # The registry still serves the tag only when both index media types are
+    # offered: a request naming just the image manifest types gets 404.
+    old_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    old_header = (
+        "application/vnd.oci.image.manifest.v1+json, "
+        "application/vnd.docker.distribution.manifest.v2+json"
+    )
+    response = await old_client.get(
+        "https://ghcr.io/v2/capacium/cap/manifests/1.1.11",
+        headers={"Accept": old_header},
+    )
+    assert response.status_code == 404
+    assert response.json()["errors"][0]["code"] == "MANIFEST_UNKNOWN"
+
+
+# --- Regression: 404 absent, any other non-200 unknown ----------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, expected", [(404, False), (500, None)])
+async def test_ghcr_keeps_404_absent_and_500_unknown(status, expected):
+    """Criterion 2: the widened Accept header changes neither outcome. A 404
+    stays absent, and every other non-200 stays unknown (None) — the 3.8.0
+    contract."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"token": "anon"})
+        if "/manifests/" in request.url.path:
+            return httpx.Response(status, json={"message": "probe"})
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    reader = asset_manifest.HttpxChannelReader(client=client)
+    assert await reader.present_at("ghcr", "langevc/engine", VERSION) is expected
 
 
 # --- Regression: an unread destination is never red --------------------------
