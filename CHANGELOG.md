@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.8.1
+
+The manifest check read an existing multi-arch container image as absent. The ghcr probe sent `Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json`, and the registry answers `404 MANIFEST_UNKNOWN` to that header for an image whose tag points at an index. A repository that publishes a multi-arch image therefore showed a false pending inside `deadline_minutes` and a false red ghcr line after it, on every release; the same three versions of `ghcr.io/capacium/cap` (1.1.9, 1.1.10, 1.1.11) answered 404 to the old header and 200 to the new one.
+
+- The ghcr probe's `Accept` header also lists `application/vnd.oci.image.index.v1+json` and `application/vnd.docker.distribution.manifest.list.v2+json`, so an index-only image is read as present. A `404` stays absent and any other non-200 answer stays unknown (`None`), unchanged from 3.8.0.
+- `asset_manifest.py` no longer carries the eleven lint findings it had on its own (`Optional[X]` becomes `X | None`, one import order, `removeprefix`); no behaviour changes.
+
 ## 3.8.0
 
 `ops-engine-release-attach` published only a subset of a repository's declared destinations, and only when it was asked to narrow a run. A workflow that selected a destination with `--destination FORGE:REPO` could publish to one forge alone, but a run without the flag always tried every declared destination and needed every credential. A repository whose release lives on GitHub alone therefore could not publish from a GitHub runner without also having, and partly setting up, a Forgejo destination.
