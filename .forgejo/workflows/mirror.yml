@@ -16,6 +16,12 @@ name: Mirror to GitHub
 # workspace, so there is nothing to wait for and nothing to re-download here. This file
 # keeps exactly the force-push below, unchanged in intent.
 #
+# RN-002 -- Renovate branches never reach the mirror. A push of
+# refs/heads/renovate/* (including the onboarding renovate/configure) updates
+# the Forgejo repository only; GitHub is a read-only mirror of the canonical
+# work, not of a bot's per-dependency branches. The guard is a skip, not a
+# failed job: mirroring that ref is not an error, it is simply not mirrored.
+#
 # ADP-009 -- the repository this workflow pushes to is a destination, so it must come
 # from the committed config layer, never from this file as a literal. The GitHub
 # destination is read out of `.ops.yaml` below (stdlib only, REL-006: this job carries
@@ -39,6 +45,12 @@ jobs:
           GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
         run: |
           set -euo pipefail
+          case "${GITHUB_REF}" in
+            refs/heads/renovate/*)
+              echo "mirror-skipped ref=${GITHUB_REF} reason=renovate-branch"
+              exit 0
+              ;;
+          esac
           mirror_repo="$(
             python3 - <<'PY'
           import sys
