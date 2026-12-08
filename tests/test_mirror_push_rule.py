@@ -24,7 +24,12 @@ import subprocess
 
 import pytest
 
-from ops_engine import mirror_push_destinations, push_repo_event
+try:
+    from ops_engine import mirror_push_destinations, push_repo_event
+except ImportError:  # red on the 3.8.2 base: the two entry points do not exist yet
+    mirror_push_destinations = None
+    push_repo_event = None
+
 from ops_engine.config_loader import Destination, MirrorConfig, RepoConfig
 
 SHA = "a" * 40
@@ -47,6 +52,15 @@ def _replica():
 
 
 # ── mirror_push_destinations: the rule, as a pure query ──────────────────────
+
+
+def test_entry_points_exist_on_the_public_surface():
+    assert callable(mirror_push_destinations), (
+        "mirror_push_destinations must be exported by ops_engine (OF-049)"
+    )
+    assert callable(push_repo_event), (
+        "push_repo_event must be exported by ops_engine (OF-049)"
+    )
 
 
 def test_returns_only_private_mirror_destinations():
