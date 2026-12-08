@@ -1,5 +1,5 @@
 {
- "candidate_sha": "0f6fb3417405e3aa7e820330498b23983722192d",
+ "candidate_sha": "bb55965ff7b4938555e13dfb8aa0311e7cc9bd41",
  "result": "green",
  "runs": [
   {
@@ -43,13 +43,13 @@
    "ok": true
   },
   {
-   "name": "base-3.7.4",
+   "name": "negative-control",
    "ok": false,
    "expected": "red",
-   "names": "the real 'Release (GitHub)' run of v0.9.1 on ops_engine-3.7.4-py3-none-any.whl concluded failure: destination 'github':LangeVC/release-e2e has no credential; variable 'GH_MIRROR_TOKEN' not found in supplied credentials"
+   "names": "forgejo: missing asset 'release-e2e-0.1.1.zip'; github: missing asset 'release-e2e-0.1.1.zip'"
   }
  ],
- "engine": "ops-engine 3.8.1 wheel built from 0f6fb34 (sha256 d7218508317d069c59b26ebf22b0c7442486ad4ee485c8a4e8da4ca6f48121e5)",
- "harness": "release-e2e main 96e511a, runs 1 to 3 each with the six REA-021 orderings and the real 'Release (GitHub)' run gate (GitHub runs 47654707313, 47654933018, 47655350416; run 3 was repeated once after its first attempt failed in webhook-redelivery on a GitHub 422 upload answer, recorded in the finding), declared-template run alone, negative control on the 3.7.4 wheel (GitHub run 47655481701); live on both forges",
- "produced_at": "2026-12-06T14:00:00Z"
+ "engine": "ops-engine 3.8.2 wheel built from bb55965 (sha256 3bca308a6e0eb54d2ac11007ff4296f05eecfa9323931d262952186eafa733cd)",
+ "harness": "release-e2e main a46effa; every GitHub 'Release (GitHub)' run of the passes executed on a46effa; runs 1 to 3 each with the six REA-021 orderings and the real run gate (GitHub runs 48101730146, 48102186589, 48102611721), declared-template alone, negative control removing a published asset. Not repeated: the real GitHub run on an older wheel. One non-gated GitHub run (48101902434, layover-first of run 2) failed with a 404 reading back the release; the likely cause is the harness cleanup deleting it while the workflow still verified (not proven). A leftover v0.1.7 release of the declared-template run was removed afterwards.",
+ "produced_at": "2026-12-08T16:10:00Z"
 }
