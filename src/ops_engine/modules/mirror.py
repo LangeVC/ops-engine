@@ -348,6 +348,68 @@ def resolve_destinations(
     return layer2.resolve_destinations()
 
 
+def mirror_push_destinations(repo_config: Any) -> list[Destination]:
+    """Which destinations a push event mirrors, by the ONE rule (OF-049).
+
+    The engine decides from the repository configuration alone; the layover
+    decides nothing. A push mirrors exactly the ``role: mirror`` destinations
+    whose declared ``visibility`` is ``"private"``:
+
+    * ``mirror.enabled`` false (or a ``MirrorConfig`` whose ``enabled`` is
+      false) means NOTHING is pushed — the repository is not synced;
+    * no mirror block means enabled;
+    * a public destination and an undeclared visibility are never returned:
+      public destinations keep the repository's own mirror workflow, and an
+      undeclared visibility is refused fail-closed by :meth:`MirrorHandler.push_event`
+      rather than pushed by this rule;
+    * branch and tag pushes are treated alike (the ref is the webhook's ref);
+    * ``role`` other than ``mirror`` (``release``, ``replica``) is never a push.
+
+    An empty list is the answer to "does this repository have anything to push":
+    the layover syncs and calls the push only when this list is non-empty.
+    """
+    if repo_config.mirror is not None and not repo_config.mirror.enabled:
+        return []
+    return [
+        dest
+        for dest in (repo_config.destinations or [])
+        if dest.role == "mirror" and dest.visibility == "private"
+    ]
+
+
+async def push_repo_event(
+    repo_config: Any,
+    event: dict[str, Any],
+    *,
+    repo_dir: str,
+    runner: Optional[Callable[[list[str], str], Awaitable[tuple[int, str]]]] = None,
+    audit: Optional[list[str]] = None,
+    credentials: Optional[dict[str, str]] = None,
+) -> list[str]:
+    """Run the ONE mirror rule for a push event and push the triggering ref.
+
+    This is the single engine entry point a layover calls for a push event: it
+    resolves the destinations with :func:`mirror_push_destinations` and pushes
+    the triggering ref to exactly those, with the same visibility and audit
+    behaviour as :meth:`MirrorHandler.push_event`. A layover supplies only the
+    synced ``repo_dir`` and the credentials; the destinations, and therefore
+    whether anything is pushed at all, come from the repository configuration.
+
+    Returns the audit lines of this call (empty when nothing is pushed).
+    """
+    destinations = mirror_push_destinations(repo_config)
+    if not destinations:
+        return []
+    return await MirrorHandler.push_event(
+        event,
+        destinations,
+        repo_dir=repo_dir,
+        runner=runner,
+        audit=audit,
+        credentials=credentials,
+    )
+
+
 class DefaultBranchBlockedError(RuntimeError):
     """The mirror's DEFAULT branch was refused and is now a release blocker.
 

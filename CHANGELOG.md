@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+The six layovers each decided for themselves which destination a push mirrors; the rule differed from one bot to the next. The engine now carries the one rule: `mirror_push_destinations(repo_config)` returns exactly the `role: mirror` destinations declared `visibility: private` (empty means nothing to sync, so a layover knows when to sync), and `push_repo_event(repo_config, event, ...)` pushes the triggering ref to exactly those destinations. A repository with no `mirror` block is enabled; `mirror.enabled: false` pushes nothing; a public or undeclared destination is never pushed by this path (public destinations keep their mirror workflow); branch and tag pushes are treated alike. The existing `MirrorHandler.process_event` and `MirrorHandler.push_event` behaviour is unchanged.
+
 ## 3.8.2
 
 A tag push has two publishers: the engine creates the release object, and the repository's release workflow builds the declared files and attaches them afterwards. The engine read the release back at once, found none of them and logged `partial publication ... missing` and `release-partial ... published=[]` for a release that was complete seconds later.

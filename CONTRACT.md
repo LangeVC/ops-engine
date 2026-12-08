@@ -7,7 +7,7 @@ the top-level package:
 from ops_engine import <name>
 ```
 
-As of this contract, `ops_engine.__all__` declares 46 names. Every name is
+As of this contract, `ops_engine.__all__` declares 48 names. Every name is
 classified below as either **contract** (consumers may rely on it) or
 **internal** (exposed only because Python has no hard privacy; not a promise).
 
@@ -40,7 +40,7 @@ mirror-destination methods named in prose below, the ones whose semantics are
 promised. Other methods on public classes are not signature-guarded here.
 
 By the same line, a model declared `contract: true` promises the **name**, not
-the **shape**. `MirrorConfig` is one of the 46 exports and is classified
+the **shape**. `MirrorConfig` is one of the 48 exports and is classified
 `contract: true` by name only: the `methods` array above gates the
 mirror-destination methods on `MirrorHandler`, not the fields of any model. A
 consumer may rely on the name `MirrorConfig` remaining importable and classified
@@ -101,7 +101,9 @@ of scope for this revision.
     {"name": "push_canonical_tag",             "kind": "function", "contract": true},
     {"name": "MirrorTagIdentity",             "kind": "class",    "contract": true},
     {"name": "MirrorTagIdentityError",        "kind": "class",    "contract": true},
-    {"name": "ReconcileHandler",              "kind": "class",    "contract": true}
+    {"name": "ReconcileHandler",              "kind": "class",    "contract": true},
+    {"name": "mirror_push_destinations",      "kind": "function", "contract": true},
+    {"name": "push_repo_event",               "kind": "function", "contract": true}
   ],
   "methods": [
     {
