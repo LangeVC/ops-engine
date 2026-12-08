@@ -6,6 +6,7 @@ A tag push has two publishers: the engine creates the release object, and the re
 
 - On the tag-push path, a declared or manifest file that is absent and was not built by that run is `pending`, not failed, until the deadline (`release.manifest.deadline_minutes`, 60 by default), counted from the release's `published_at`. `ops-engine-release-attach` still requires every file at once.
 - The release reconcile now checks releases that already exist: a declared file still absent after the deadline is logged as an error and listed in `failed_releases` on every cycle until it is attached. This applies to every tag since `reconcile.since`, so an older incomplete release shows up too. A repository with `release.reconcile: false` gets no later report from the engine.
+- The release reconcile tolerates a tag cut before the repository had a `.ops.yaml`. Reading `.ops.yaml` at such a tag answered `404`, and the reconcile logged `release reconcile: <tag> ... failed` and listed the tag in `failed_releases` on every cycle. A missing file at the tag now means the organisation (Layer-2) configuration applies: a release that exists on those destinations is up to date, and nothing is published. Any other HTTP error reading the file is still an error.
 
 ## 3.8.1
 

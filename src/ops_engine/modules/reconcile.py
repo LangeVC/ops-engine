@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Optional, Sequence
 
+import httpx
+
 from ops_engine.adapters.base import ForgeAdapter
 from ops_engine.adapters.factory import MissingCredentialError, adapters_for
 from ops_engine.config_loader import Destination, ReconcileConfig, ReleaseConfig
@@ -158,6 +160,47 @@ class ReconcileSinceError(ValueError):
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CommitDate = Callable[[str, str], Awaitable[datetime]]
+
+
+async def _read_ops_yaml_at_tag(
+    adapter: ForgeAdapter,
+    repo: str,
+    tag_name: str,
+) -> Optional[str]:
+    """The ``.ops.yaml`` at the tag, or ``None`` when the tag has none.
+
+    A tag cut before the file existed answers ``404`` at that ref; the
+    organisation (Layer-2) configuration applies to it. Every other failure is
+    raised so it still surfaces as the error it is.
+    """
+    try:
+        return await adapter.get_file_content(repo, ".ops.yaml", ref=tag_name)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return None
+        raise
+
+
+def _release_destinations(
+    context: "ReleaseContext",
+    repo: str,
+    ops_yaml: Optional[str],
+) -> list[Destination]:
+    """Release-role destinations from the tag's ``.ops.yaml`` or Layer 2.
+
+    ``ops_yaml`` is the Layer-3 file read at the tag. When it is absent
+    (``None``) the organisation configuration is used unchanged, exactly as
+    :func:`resolve_destinations` does for a missing file.
+    """
+    if ops_yaml is None:
+        resolved = resolve_destinations(context.ops_config, repo)
+    else:
+        with tempfile.TemporaryDirectory() as layer3_dir:
+            (Path(layer3_dir) / ".ops.yaml").write_text(ops_yaml, encoding="utf-8")
+            resolved = resolve_destinations(
+                context.ops_config, repo, repo_dir=layer3_dir
+            )
+    return [d for d in resolved if d.role == "release"]
 
 
 def _version_key(tag_name: str) -> tuple[int, ...]:
@@ -341,11 +384,13 @@ class ReconcileHandler:
                 if not await ReconcileHandler._missing_on_a_destination(
                     adapter, repo, tag_name, context, checked
                 ):
-                    ops_yaml = await adapter.get_file_content(
-                        repo, ".ops.yaml", ref=tag_name
-                    )
+                    ops_yaml = await _read_ops_yaml_at_tag(adapter, repo, tag_name)
                     overdue = await overdue_release_assets(
-                        context.ops_config, repo, tag_name, ops_yaml, checked
+                        context.ops_config,
+                        repo,
+                        tag_name,
+                        ops_yaml or "",
+                        checked,
                     )
                     if overdue:
                         reason = "; ".join(overdue)
@@ -377,16 +422,8 @@ class ReconcileHandler:
 
         Every destination found to hold one is appended to ``checked``.
         """
-        ops_yaml = await adapter.get_file_content(repo, ".ops.yaml", ref=tag_name)
-        with tempfile.TemporaryDirectory() as layer3_dir:
-            (Path(layer3_dir) / ".ops.yaml").write_text(ops_yaml, encoding="utf-8")
-            destinations = [
-                d
-                for d in resolve_destinations(
-                    context.ops_config, repo, repo_dir=layer3_dir
-                )
-                if d.role == "release"
-            ]
+        ops_yaml = await _read_ops_yaml_at_tag(adapter, repo, tag_name)
+        destinations = _release_destinations(context, repo, ops_yaml)
         adapters = context.adapters
         if adapters is None:
             if context.credentials is not None:
