@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.8.2
 
 A tag push has two publishers: the engine creates the release object, and the repository's release workflow builds the declared files and attaches them afterwards. The engine read the release back at once, found none of them and logged `partial publication ... missing` and `release-partial ... published=[]` for a release that was complete seconds later.
 
