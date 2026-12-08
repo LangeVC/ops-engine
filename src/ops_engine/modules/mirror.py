@@ -441,39 +441,73 @@ class MirrorHandler:
         event: dict[str, Any],
         config: MirrorConfig,
         mirror_adapter: ForgeAdapter | None = None,
-    ) -> None:
+        *,
+        destinations: Optional[Sequence[Destination]] = None,
+        repo_dir: Optional[str] = None,
+        runner: Optional[Callable[[list[str], str], Awaitable[tuple[int, str]]]] = None,
+        audit: Optional[list[str]] = None,
+        candidate_globs: Optional[Sequence[str]] = None,
+        visibility_exceptions: Optional[Sequence[tuple[str, str]]] = None,
+        credentials: Optional[dict[str, str]] = None,
+    ) -> Optional[list[str]]:
         """Process a push event and verify mirror sync.
+
+        When ``config.mirror_url`` is set this is the verify-only path: it waits
+        for the mirror to catch up and reports drift. When ``config.mirror_url``
+        is absent and ``destinations`` is supplied (LVC-293), the engine pushes
+        the triggering ref to the mirror destinations itself via
+        :meth:`push_event`, with the visibility gate keyed on each destination's
+        declared visibility. The returned audit lines are the push path's; the
+        verify path returns ``None``.
 
         Args:
             adapter: Adapter for the primary forge (where the push happened).
             event: Normalized webhook event.
             config: Mirror configuration.
             mirror_adapter: Adapter for the mirror forge. If None, uses the same adapter.
+            destinations: Mirror destinations to push to when there is no mirror_url.
+            repo_dir: Local repository directory for the push path.
+            runner: git runner override (tests); defaults to real git.
+            audit: Audit list the push path appends its lines to.
+            candidate_globs: Candidate planning-path globs for the visibility gate.
+            visibility_exceptions: ``(path, blob)`` pairs the gate excuses.
+            credentials: Forge credential mapping for the push path.
         """
         if not config.enabled:
-            return
+            return None
 
         event_type = event.get("event_type")
         repo = event.get("repo")
         raw = event.get("raw", {})
 
         if event_type != "push" or not repo:
-            return
+            return None
 
-        # Only verify pushes to default branch (not tags)
+        # Only push/verify branches (not tags)
         ref = raw.get("ref", "")
         if not ref.startswith("refs/heads/"):
-            return
+            return None
         branch = ref.removeprefix("refs/heads/")
 
         # Get the SHA that was pushed to primary
         primary_sha = raw.get("after") or raw.get("head_commit", {}).get("id")
         if not primary_sha:
-            return
+            return None
 
         if not config.mirror_url:
+            if destinations:
+                return await MirrorHandler.push_event(
+                    event,
+                    destinations,
+                    repo_dir=repo_dir or "",
+                    runner=runner,
+                    audit=audit,
+                    candidate_globs=candidate_globs,
+                    visibility_exceptions=visibility_exceptions,
+                    credentials=credentials,
+                )
             logger.warning(f"Mirror config for {repo} has no mirror_url")
-            return
+            return None
 
         # Wait for mirror sync (mirrors are typically async)
         wait_seconds = min(config.max_drift_seconds, 60)
