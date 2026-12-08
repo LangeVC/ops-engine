@@ -26,6 +26,7 @@ from ops_engine.modules.mirror import MirrorHandler, resolve_destinations
 from ops_engine.modules.release import (
     ReleaseContext,
     _release_tag,
+    overdue_release_assets,
 )
 
 logger = logging.getLogger(__name__)
@@ -307,6 +308,10 @@ class ReconcileHandler:
         is left alone: a duplicate answer to the create call continues with the
         existing object (REA-011).
 
+        A tag whose release exists everywhere is checked read-only for its
+        declared files: one still absent after the deadline is recorded in
+        ``failed`` and logged on every cycle until it is attached.
+
         A tag that is refused or fails is recorded in the report and the other
         tags still run. A repository without ``release.enabled``, or with ``release.reconcile`` set
         to false (the switch that disables the reconcile), is not read.
@@ -332,10 +337,25 @@ class ReconcileHandler:
             if not fnmatch.fnmatch(tag_name, release_config.tag_pattern):
                 continue
             try:
+                checked: list[tuple[Destination, ForgeAdapter]] = []
                 if not await ReconcileHandler._missing_on_a_destination(
-                    adapter, repo, tag_name, context
+                    adapter, repo, tag_name, context, checked
                 ):
-                    report.up_to_date.append(tag_name)
+                    ops_yaml = await adapter.get_file_content(
+                        repo, ".ops.yaml", ref=tag_name
+                    )
+                    overdue = await overdue_release_assets(
+                        context.ops_config, repo, tag_name, ops_yaml, checked
+                    )
+                    if overdue:
+                        reason = "; ".join(overdue)
+                        logger.error(
+                            f"release reconcile: {tag_name} on {repo} is "
+                            f"incomplete: {reason}"
+                        )
+                        report.failed[tag_name] = reason
+                    else:
+                        report.up_to_date.append(tag_name)
                     continue
                 await _release_tag(adapter, repo, tag_name, release_config, context)
             except Exception as exc:  # noqa: BLE001 (record — the report, not abort)
@@ -347,9 +367,16 @@ class ReconcileHandler:
 
     @staticmethod
     async def _missing_on_a_destination(
-        adapter: ForgeAdapter, repo: str, tag_name: str, context: ReleaseContext
+        adapter: ForgeAdapter,
+        repo: str,
+        tag_name: str,
+        context: ReleaseContext,
+        checked: list[tuple[Destination, ForgeAdapter]],
     ) -> bool:
-        """True when ``tag_name`` has no release on some release destination."""
+        """True when ``tag_name`` has no release on some release destination.
+
+        Every destination found to hold one is appended to ``checked``.
+        """
         ops_yaml = await adapter.get_file_content(repo, ".ops.yaml", ref=tag_name)
         with tempfile.TemporaryDirectory() as layer3_dir:
             (Path(layer3_dir) / ".ops.yaml").write_text(ops_yaml, encoding="utf-8")
@@ -380,6 +407,7 @@ class ReconcileHandler:
                         destination.repo, tag_name
                     ):
                         return True
+                    checked.append((destination, dest_adapters[0]))
                 return False
             adapters = adapters_for(
                 destinations,
@@ -394,6 +422,7 @@ class ReconcileHandler:
         for destination, dest_adapter in zip(destinations, adapters):
             if not await dest_adapter.release_exists(destination.repo, tag_name):
                 return True
+            checked.append((destination, dest_adapter))
         return False
 
     @staticmethod

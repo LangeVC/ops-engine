@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+A tag push has two publishers: the engine creates the release object, and the repository's release workflow builds the declared files and attaches them afterwards. The engine read the release back at once, found none of them and logged `partial publication ... missing` and `release-partial ... published=[]` for a release that was complete seconds later.
+
+- On the tag-push path, a declared or manifest file that is absent and was not built by that run is `pending`, not failed, until the deadline (`release.manifest.deadline_minutes`, 60 by default), counted from the release's `published_at`. `ops-engine-release-attach` still requires every file at once.
+- The release reconcile now checks releases that already exist: a declared file still absent after the deadline is logged as an error and listed in `failed_releases` on every cycle until it is attached. This applies to every tag since `reconcile.since`, so an older incomplete release shows up too. A repository with `release.reconcile: false` gets no later report from the engine.
+
 ## 3.8.1
 
 The manifest check read an existing multi-arch container image as absent. The ghcr probe sent `Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json`, and the registry answers `404 MANIFEST_UNKNOWN` to that header for an image whose tag points at an index. A repository that publishes a multi-arch image therefore showed a false pending inside `deadline_minutes` and a false red ghcr line after it, on every release; the same three versions of `ghcr.io/capacium/cap` (1.1.9, 1.1.10, 1.1.11) answered 404 to the old header and 200 to the new one.
