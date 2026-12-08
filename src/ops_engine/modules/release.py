@@ -434,6 +434,7 @@ class ReleaseHandler:
         free_space_reader: object = None,
         changelog_url: str = "",
         selected_only: bool = False,
+        files_attached_later: bool = False,
     ) -> "PublicationReport":
         """Publish a built release to every destination resolved from config.
 
@@ -580,6 +581,15 @@ class ReleaseHandler:
         ``False`` every destination is judged exactly as the full run always
         did, so the same fixture keeps its previous verdicts.
 
+        ``files_attached_later`` says the caller is not the builder: the
+        tag-push path creates the release object while the repository's own
+        release workflow still builds the files and attaches them (D2). A
+        declared or manifest file that is absent and not part of this run's
+        ``artifact_dir`` is then ``pending`` until the deadline
+        (``release.manifest.deadline_minutes``, 60 by default) and failed
+        after it. The default ``False`` requires it at once, which is what
+        ``ops-engine-release-attach`` needs.
+
         Raises:
             ValueError: a supplied ``adapters`` list does not match the resolved
                 destination count.
@@ -669,6 +679,15 @@ class ReleaseHandler:
             )
         )
         now = datetime.now(timezone.utc)
+        # The files this run expects from somebody else. A file it built itself
+        # is its own to deliver and is never waited for.
+        awaited: frozenset[str] = frozenset()
+        if files_attached_later:
+            expected = set(declared)
+            for pieces in requirements.values():
+                expected.update(piece_name for piece_name, _ in pieces)
+            awaited = frozenset(expected - {built for built, _ in artifacts})
+        deadline_minutes = _deadline_minutes(manifest)
 
         report = PublicationReport(repo=repo, tag_name=tag_name)
         # Destinations this run read back, and the release clock the pending
@@ -704,7 +723,8 @@ class ReleaseHandler:
                     return False
                 await _verify_destination_assets(
                     adapter, destination, report, audit, tag_name, label,
-                    declared, artifacts,
+                    declared, artifacts, awaited=awaited,
+                    deadline_minutes=deadline_minutes, now=now,
                 )
                 return True
             # A manifest that names no piece for this destination leaves it
@@ -748,6 +768,7 @@ class ReleaseHandler:
             _judge_manifest_pieces(
                 report, audit, tag_name, label, manifest, pieces, declared,
                 assets, artifacts, since, now, selected_only=selected_only,
+                awaited=awaited, published_since=_release_clock(found) or now,
             )
             return True
 
@@ -2154,6 +2175,69 @@ async def _destination_clock(
     return parse_timestamp(found.get("created_at"))
 
 
+def _release_clock(release: dict[str, Any]) -> Optional[datetime]:
+    """When the release appeared on its forge.
+
+    ``published_at`` first: GitHub's ``created_at`` is the date of the tagged
+    commit, which can be much older than the release.
+    """
+    return parse_timestamp(release.get("published_at")) or parse_timestamp(
+        release.get("created_at")
+    )
+
+
+def _deadline_minutes(manifest: Optional[AssetManifest]) -> int:
+    """The manifest's deadline, or its default for a repo with no manifest."""
+    if manifest is not None:
+        return manifest.deadline_minutes
+    return AssetManifest().deadline_minutes
+
+
+async def overdue_release_assets(
+    config: OpsEngineConfig,
+    repo: str,
+    tag_name: str,
+    ops_yaml: str,
+    paired: Iterable[tuple[Destination, ForgeAdapter]],
+) -> list[str]:
+    """Declared files still absent from a release after the deadline.
+
+    Read-only. The tag-push path leaves a file another run attaches as pending
+    and never looks again; the release reconcile asks here. Returns one
+    ``"<label>: <name> missing"`` entry per overdue file.
+    """
+    with tempfile.TemporaryDirectory() as layer3_dir:
+        (Path(layer3_dir) / ".ops.yaml").write_text(ops_yaml, encoding="utf-8")
+        declared = _declared_release_asset_names(config, repo, layer3_dir, tag_name)
+        manifest = _resolved_manifest(config, repo, layer3_dir)
+    requirements = (
+        _manifest_requirements(manifest, repo, tag_name)
+        if manifest is not None else {}
+    )
+    deadline_minutes = _deadline_minutes(manifest)
+    overdue: list[str] = []
+    for destination, adapter in paired:
+        label = _destination_label(destination)
+        expected = dict.fromkeys(declared)
+        expected.update(
+            dict.fromkeys(name for name, _ in requirements.get(label, ()))
+        )
+        if not expected:
+            continue
+        found = await adapter.find_release(destination.repo, tag_name)
+        if not isinstance(found, dict) or found.get("id") is None:
+            continue
+        since = _release_clock(found)
+        if since is None or not deadline_passed(since, deadline_minutes):
+            continue
+        assets = await adapter.list_release_assets(destination.repo, found["id"])
+        attached = {a.get("name") for a in assets or () if isinstance(a, dict)}
+        overdue += [
+            f"{label}: {name} missing" for name in expected if name not in attached
+        ]
+    return overdue
+
+
 def _producer_destination(producer: str, repo: str) -> str:
     """Where a piece with no ``destinations`` is expected: its own forge."""
     return f"{producer}:{repo}"
@@ -2195,6 +2279,8 @@ def _judge_manifest_pieces(
     now: datetime,
     *,
     selected_only: bool = False,
+    awaited: frozenset[str] = frozenset(),
+    published_since: Optional[datetime] = None,
 ) -> None:
     """Judge one destination's manifest pieces against the deadline.
 
@@ -2207,6 +2293,9 @@ def _judge_manifest_pieces(
     a declared file the manifest assigns to another destination skipped. A full
     run judges every destination exactly as before, so the narrowing never
     changes a run that did not ask for it.
+
+    A name in ``awaited`` is attached by another run, whatever its producer:
+    absent, it is pending until the deadline counted from ``published_since``.
     """
     attached = {
         asset.get("name"): asset
@@ -2229,6 +2318,10 @@ def _judge_manifest_pieces(
     problems: list[str] = []
     pending: list[str] = []
     entries: list[str] = []
+    waiting_since = published_since or since
+    still_expected = not deadline_passed(
+        waiting_since, manifest.deadline_minutes, now
+    )
     # The manifest may extend the REA-014 declaration; a declared file that is
     # not a manifest piece is still read back as before.
     for name in declared:
@@ -2241,6 +2334,9 @@ def _judge_manifest_pieces(
             continue
         existing = attached.get(name)
         if existing is None:
+            if name in awaited and still_expected:
+                pending.append(f"{name} since={waiting_since.isoformat()}")
+                continue
             problems.append(f"{name} missing")
             continue
         data = dict(artifacts).get(name)
@@ -2255,6 +2351,12 @@ def _judge_manifest_pieces(
     for name, producer in requirements.items():
         existing = attached.get(name)
         if existing is None:
+            if name in awaited and still_expected:
+                pending.append(
+                    f"{name} producer={producer} "
+                    f"since={waiting_since.isoformat()}"
+                )
+                continue
             if producer == "github" and not deadline_passed(
                 since, manifest.deadline_minutes, now
             ):
@@ -2583,6 +2685,10 @@ async def _verify_destination_assets(
     label: str,
     declared: list[str],
     artifacts: list[tuple[str, bytes]],
+    *,
+    awaited: frozenset[str],
+    deadline_minutes: int,
+    now: datetime,
 ) -> bool:
     """Read the destination's release back and check every declared file.
 
@@ -2595,6 +2701,10 @@ async def _verify_destination_assets(
     ``skipped`` / ``supplemented`` / ``up_to_date`` and is recorded in
     ``failed`` with a detail naming each failing file (and both digests where
     the forge exposes one); the audit line reads ``result=verify-failed``.
+
+    An absent file named in ``awaited`` is attached by another run: inside the
+    deadline it is recorded in ``report.pending`` and the line reads
+    ``result=pending``.
     """
     try:
         found = await adapter.find_release(destination.repo, tag_name)
@@ -2615,10 +2725,16 @@ async def _verify_destination_assets(
     }
     build = dict(artifacts)
     problems: list[str] = []
+    pending: list[str] = []
     entries: list[str] = []
+    since = _release_clock(found) or now
+    still_expected = not deadline_passed(since, deadline_minutes, now)
     for name in declared:
         existing = attached.get(name)
         if existing is None:
+            if name in awaited and still_expected:
+                pending.append(f"{name} since={since.isoformat()}")
+                continue
             problems.append(f"{name} missing")
             continue
         data = build.get(name)
@@ -2634,7 +2750,11 @@ async def _verify_destination_assets(
         entries.append(f"{name} {_asset_sha256(data)}")
     if problems:
         return _fail_verification(report, audit, tag_name, label, problems)
-    report.verified[label] = entries
+    if entries:
+        report.verified[label] = entries
+    if pending:
+        _record_pending(report, audit, tag_name, label, pending)
+        return True
     _audit_destination(audit, tag_name, label, "verified", ", ".join(entries))
     return True
 
@@ -2818,6 +2938,7 @@ async def _release_tag(
             publisher_login=context.publisher_login,
             release_body=body,
             channel_reader=context.channel_reader,
+            files_attached_later=True,
         )
     if report.partial:
         await _notify_partial(context.ops_config, repo, tag_name, report)
