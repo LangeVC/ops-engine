@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.8.3
 
 The six layovers each decided for themselves which destination a push mirrors; the rule differed from one bot to the next. The engine now carries the one rule: `mirror_push_destinations(repo_config)` returns exactly the `role: mirror` destinations declared `visibility: private` (empty means nothing to sync, so a layover knows when to sync), and `push_repo_event(repo_config, event, ...)` pushes the triggering ref to exactly those destinations. A repository with no `mirror` block is enabled; `mirror.enabled: false` pushes nothing; a public or undeclared destination is never pushed by this path (public destinations keep their mirror workflow); branch and tag pushes are treated alike. This rule does not change `MirrorHandler.process_event` or `MirrorHandler.push_event`.
 
@@ -15,6 +15,11 @@ The event push and the full state sync forced their refspecs, so a commit made d
 - `mirror_push_destinations` resolves destinations with `RepoConfig.resolve_destinations()`, so a repository that declares its mirror only through the deprecated `mirror.github` or `mirror.mirror_url` aliases is mirrored by the push rule too.
 - A repository declared more than once (the same remote host and path, whatever the forge is called and however it is spelled; any role) is judged by its strictest declaration: undeclared beats `public`, which beats `private`. A `private` duplicate no longer pushes past the public gate in the push rule, `push_event` or `sync_state`. A `release` or `replica` entry without `visibility` therefore stops the push to a `private` mirror entry of the same repository.
 - A push event reads the destination before it pushes; a destination that cannot be read is refused with `reason=destination-unreadable`.
+
+Two new pieces prepare the scanner-check ring. Neither is called by any release, mirror or reconcile path in this version, so no repository's behaviour changes through them.
+
+- **Check gate, not wired.** `ops_engine.modules.check_gate` reads named check verdicts (schema version 1) from the commit statuses of one designated identity and decides, per direction (`inbound`, `outbound`), whether the required checks are met for an exact commit SHA or `sha256:` file digest. A new optional `checks:` block in the repository configuration declares the identity, the required checks per gate with mode `observe` (default; reports `would_block`, never blocks) or `enforce`, and time-boxed waivers (check, rule, subject, reason, expiry). In `enforce` mode a missing, failed, errored, foreign-identity or unreadable verdict blocks; a waiver excuses only a failing verdict whose listed rules are all waived, and lapses at its expiry. With no `checks:` block nothing is checked, as before. Nothing in the engine calls the gate yet and it fetches no statuses; a caller must supply them, so declaring `checks:` in `enforce` mode does not block anything in this version.
+- **Scanner adapter facade.** The package `ops_engine.checks` offers one entry point, `scan(subject, profile)`, for a check workflow. It returns a versioned report (schema version 1) with the verdict `pass`, `fail` or `error`, through adapters for `betterleaks` and `osv-scanner`. An unknown tool, an unreadable output or a scanner warning about skipped content yields `error`, never `pass`. The scanner reads a throwaway copy of the subject, and the tool binary and its config are pinned by digest, so files in the subject cannot configure or silence the scan. No engine module imports the package, and it is not part of the promised public surface.
 
 ## 3.8.2
 
