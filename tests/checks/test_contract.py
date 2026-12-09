@@ -22,6 +22,7 @@ from ops_engine.checks import (
     load_report,
     scan,
 )
+from ops_engine.checks import subject as subject_module
 from ops_engine.checks.adapters import ADAPTERS
 
 SAMPLES = Path(__file__).parent / "samples"
@@ -222,7 +223,7 @@ def test_tool_gets_a_copy_a_trusted_config_and_a_clean_environment(
     assert str(tmp_path / "trusted" / "config.toml") in " ".join(runner.argv)
     assert not runner.cwd.is_relative_to(runner.argv[-1])
     assert not {"BETTERLEAKS_CONFIG_TOML", "SOME_TOKEN"} & set(runner.env)
-    assert list(runner.seen) == ["app.py"]
+    assert sorted(runner.seen) == [".git.as-content/config", "app.py"]
     assert not Path(runner.argv[-1]).exists(), "the copy is thrown away"
 
 
@@ -418,3 +419,143 @@ def test_no_engine_module_imports_the_facade():
             if any("checks" in n.split(".") for n in names):
                 offenders.append(str(path))
     assert not offenders
+
+
+# --- review findings ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"{c}": "SECRET", "{c}.as-content": "benign"},
+        {"x/.git/lock": "SECRET", "x/.git.as-content/lock": "benign"},
+        {"x/.git/one": "a", "x/.git.as-content/two": "b"},
+    ],
+    ids=["control-file", "nested-git-same-name", "nested-git-merged"],
+)
+@pytest.mark.parametrize("kind", ["tree", "commit"])
+def test_colliding_copies_are_an_error_not_an_overwrite(tmp_path, tool, files, kind):
+    control = min(ADAPTERS[tool.name].control_files)
+    files = {name.format(c=control): text for name, text in files.items()}
+    if kind == "commit" and any(".git/" in name for name in files):
+        pytest.skip("git refuses to commit a path named .git")
+    root = _tree(tmp_path, files)
+    if kind == "tree":
+        subject = Subject.tree(root)
+    else:
+        _git(root, "init", "-q")
+        subject = Subject.commit(root, _commit(root))
+    runner = Recorded(_sample(tool, "clean"))
+    report = _scan(tmp_path, tool, runner, subject)
+    assert (report.verdict, runner.calls) == ("error", 0)
+    assert "collide" in report.reason
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "WRN skipping archive: exceeds max archive depth path=deep.zip",
+        "9:18PM WRN error reading archive error=x path=a.zip",
+        "9:18PM WRN could not read compressed file",
+        "9:18PM WRN skipping file: permission denied",
+        "ERR skipping file: could not get info",
+        "\x1b[90m9:18PM\x1b[0m \x1b[31mWRN\x1b[0m skipping directory",
+        "9:18PM WRN leaks found: 1 and then something else",
+    ],
+)
+def test_betterleaks_skipped_content_is_an_error(tmp_path, line):
+    runner = Recorded("[]", stderr=line + "\n")
+    assert _scan(tmp_path, TOOLS[0], runner).verdict == "error"
+
+
+def test_betterleaks_own_summary_warning_is_not_a_skip(tmp_path):
+    stderr = "9:18PM INF scanned ~1 KB in 2ms\n9:18PM WRN leaks found: 1\n"
+    runner = Recorded(_sample(TOOLS[0], "findings"), 3, stderr)
+    report = _scan(tmp_path, TOOLS[0], runner)
+    assert report.verdict == "fail", report.reason
+    assert "--max-archive-depth=8" in runner.argv
+    assert "--log-level=info" in runner.argv
+
+
+def test_root_git_of_a_tree_is_content(tmp_path, tool):
+    for number, files in enumerate(
+        [{".git": "SECRET", "a.py": ""}, {".git/x": "SECRET", "a.py": ""}]
+    ):
+        base = tmp_path / str(number)
+        base.mkdir()
+        runner = Recorded(_sample(tool, "clean"))
+        _scan(base, tool, runner, Subject.tree(_tree(base, files)))
+        assert b"SECRET" in runner.seen.values()
+        assert not [p for p in runner.seen if ".git" in p.split("/")]
+
+
+def test_osv_uncalled_only_results_fail_instead_of_erroring(tmp_path):
+    def osv(argv, env, cwd, timeout):
+        # determineReturnErr of 2.7.1: uncalled or unimportant results are
+        # printed, and exit 0 unless --all-vulns is given.
+        stdout = _sample(TOOLS[1], "findings").replace("@ROOT@", argv[-1])
+        return ToolRun(1 if "--all-vulns" in argv else 0, stdout.encode(), b"")
+
+    report = _scan(tmp_path, TOOLS[1], osv)
+    assert report.verdict == "fail", report.reason
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"tool": None},
+        {"tool": 5},
+        {"tool": ["betterleaks"]},
+        {"executable": None},
+        {"config": 5},
+        {"timeout_seconds": None},
+        {"timeout_seconds": 0},
+        {"timeout_seconds": "60"},
+    ],
+    ids=str,
+)
+def test_a_bad_profile_is_an_error_not_an_exception(tmp_path, changes):
+    runner = Recorded("[]")
+    report = _scan(tmp_path, TOOLS[0], runner, **changes)
+    assert (report.verdict, runner.calls) == ("error", 0)
+
+
+def test_no_profile_at_all_is_an_error_not_an_exception(tmp_path):
+    report = scan(Subject.tree(_tree(tmp_path)), None)
+    assert report.verdict == "error"
+
+
+@pytest.mark.parametrize("case", ["file-subject", "file-in-tree", "directory"])
+def test_a_path_swapped_for_a_link_is_not_followed(tmp_path, monkeypatch, case):
+    """Swap the source after its type was checked and before it is copied."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_text("HOST FILE", encoding="utf-8")
+    root = _tree(tmp_path, {"d/f": "original"})
+    if case == "directory":
+        victim, destination = root / "d", outside
+    else:
+        victim, destination = root / "d" / "f", outside / "f"
+
+    real = subject_module._Writer.target
+
+    def swap_then_target(writer, relative):
+        if not victim.is_symlink():
+            victim.rename(tmp_path / "moved")
+            victim.symlink_to(destination)
+        return real(writer, relative)
+
+    monkeypatch.setattr(subject_module._Writer, "target", swap_then_target)
+    subject = Subject.file(victim) if case == "file-subject" else Subject.tree(root)
+    runner = Recorded("[]")
+    report = _scan(tmp_path, TOOLS[0], runner, subject)
+    seen = getattr(runner, "seen", {})
+    assert b"HOST FILE" not in seen.values(), report.verdict
+
+
+def test_a_file_subject_that_is_already_a_link_is_refused(tmp_path):
+    (tmp_path / "real").write_text("x", encoding="utf-8")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    runner = Recorded("[]")
+    report = _scan(tmp_path, TOOLS[0], runner, Subject.file(tmp_path / "link"))
+    assert (report.verdict, runner.calls) == ("error", 0)

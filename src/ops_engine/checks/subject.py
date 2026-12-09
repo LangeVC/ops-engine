@@ -5,8 +5,11 @@ A scanner never reads the original. It reads a copy in which
 * every file a tool would treat as its configuration or ignore list is renamed,
   so its content is still scanned but not obeyed;
 * a symbolic link is a plain file holding the link target;
-* there is no repository metadata, so no hook, filter or textconv helper of the
-  subject can run.
+* a ``.git`` is renamed too, so no tool sees repository metadata and no hook,
+  filter or textconv helper of the subject can run.
+
+Originals are opened without following links, copies are created exclusively,
+and two entries that would land on one name are an error.
 
 The identity in the report is computed or verified here, never just taken from
 the caller. Anything that cannot be copied raises, so it cannot be skipped.
@@ -22,7 +25,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 
 RENAME_SUFFIX = ".as-content"
 _FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -50,7 +53,10 @@ class Subject:
 
     @classmethod
     def tree(cls, path: str | os.PathLike) -> Subject:
-        """A directory as it is on disk. Its root ``.git`` is not part of it."""
+        """Everything in a directory, a ``.git`` included, as plain content.
+
+        For a checkout use ``commit``: its ``.git`` holds local state.
+        """
         return cls("tree", Path(path))
 
 
@@ -80,6 +86,8 @@ class _Writer:
         self.root = root
         self.reserved = frozenset(n.casefold() for n in control_files) | {".git"}
         self.renamed: dict[str, str] = {}
+        # copied name -> original name, for every entry and parent directory
+        self.claimed: dict[str, str] = {}
         self.count = 0
 
     def target(self, relative: str) -> Path:
@@ -92,16 +100,34 @@ class _Writer:
         ]
         if copied != parts:
             self.renamed["/".join(copied)] = relative
-        target = self.root.joinpath(*copied)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        for depth in range(1, len(parts) + 1):
+            original = "/".join(parts[:depth])
+            name = "/".join(copied[:depth])
+            if self.claimed.setdefault(name, original) != original:
+                raise ScanError("two entries of the subject collide in the copy")
+        return self.root.joinpath(*copied)
+
+    def create(self, relative: str) -> tuple[Path, BinaryIO]:
+        target = self.target(relative)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # "x" also catches what the table above cannot: names that differ
+            # only in case on a case-insensitive file system.
+            handle = open(target, "xb")  # noqa: SIM115 - closed by the caller
+        except (FileExistsError, NotADirectoryError) as exc:
+            raise ScanError("two entries of the subject collide in the copy") from exc
         self.count += 1
-        return target
+        return target, handle
 
     def write(self, relative: str, data: bytes) -> None:
-        # "x": two entries landing on one file (a case-insensitive file system)
-        # must fail instead of hiding one of them.
-        with open(self.target(relative), "xb") as handle:
+        with self.create(relative)[1] as handle:
             handle.write(data)
+
+    def copy(self, relative: str, source: BinaryIO) -> Path:
+        target, handle = self.create(relative)
+        with handle:
+            shutil.copyfileobj(source, handle)
+        return target
 
 
 def materialise(
@@ -130,11 +156,22 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _copy_file(subject: Subject, writer: _Writer) -> str:
-    if subject.path.is_symlink() or not subject.path.is_file():
+def _open_regular(path: str | Path, dir_fd: int | None = None) -> BinaryIO:
+    """Open for reading what is there now: no link followed, no FIFO waited on."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ScanError("a file of the subject cannot be opened") from exc
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
         raise ScanError("subject is not a regular file")
-    target = writer.target(subject.path.name)
-    shutil.copyfile(subject.path, target)
+    return os.fdopen(descriptor, "rb")
+
+
+def _copy_file(subject: Subject, writer: _Writer) -> str:
+    with _open_regular(subject.path) as source:
+        target = writer.copy(subject.path.name, source)
     identity = "sha256:" + _sha256(target)
     if subject.expected is not None and subject.expected != identity:
         raise ScanError("file does not have the expected digest")
@@ -142,32 +179,41 @@ def _copy_file(subject: Subject, writer: _Writer) -> str:
 
 
 def _copy_tree(subject: Subject, writer: _Writer) -> str:
-    if not subject.path.is_dir():
-        raise ScanError("subject is not a directory")
+    """Walk by directory descriptor, so no part of a path can be swapped."""
     entries: list[tuple[str, str, str]] = []
 
-    def walk(directory: Path, prefix: str) -> None:
+    def walk(directory: int, prefix: str) -> None:
         with os.scandir(directory) as scanned:
-            children = sorted(scanned, key=lambda child: child.name)
-        for child in children:
-            relative = prefix + child.name
-            mode = child.stat(follow_symlinks=False).st_mode
-            if not prefix and child.name == ".git":
-                continue
+            names = sorted(child.name for child in scanned)
+        for name in names:
+            relative = prefix + name
+            mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
             if stat.S_ISLNK(mode):
-                data = os.fsencode(os.readlink(child.path))
+                data = os.fsencode(os.readlink(name, dir_fd=directory))
                 writer.write(relative, data)
                 entries.append((relative, "l", hashlib.sha256(data).hexdigest()))
             elif stat.S_ISDIR(mode):
-                walk(Path(child.path), relative + "/")
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                child = os.open(name, flags, dir_fd=directory)
+                try:
+                    walk(child, relative + "/")
+                finally:
+                    os.close(child)
             elif stat.S_ISREG(mode):
-                target = writer.target(relative)
-                shutil.copyfile(child.path, target)
+                with _open_regular(name, dir_fd=directory) as source:
+                    target = writer.copy(relative, source)
                 entries.append((relative, "f", _sha256(target)))
             else:
                 raise ScanError("subject holds a special file")
 
-    walk(subject.path, "")
+    try:
+        root = os.open(subject.path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise ScanError("subject is not a directory") from exc
+    try:
+        walk(root, "")
+    finally:
+        os.close(root)
     digest = hashlib.sha256()
     for entry in entries:
         digest.update(os.fsencode("\0".join(entry)) + b"\n")

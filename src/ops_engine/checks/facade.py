@@ -78,8 +78,10 @@ def _trusted(path: Path, subject: Subject, label: str) -> Path:
 def scan(
     subject: Subject, profile: Profile, *, runner: Runner = run_process
 ) -> ScanReport:
-    tool = {"name": profile.tool}
-    identity = subject.expected
+    # Nothing here may raise: an error report must be possible for any profile.
+    name = getattr(profile, "tool", None)
+    tool = {"name": name if isinstance(name, str) else "unknown"}
+    identity = subject.expected if isinstance(subject.expected, str) else None
 
     def report(verdict, reason=None, findings=()) -> ScanReport:
         return ScanReport(
@@ -92,9 +94,12 @@ def scan(
         )
 
     try:
-        adapter = ADAPTERS.get(profile.tool)
+        adapter = ADAPTERS.get(name) if isinstance(name, str) else None
         if adapter is None:
             raise ScanError("unknown tool")
+        timeout = profile.timeout_seconds
+        if type(timeout) is not int or timeout <= 0:
+            raise ScanError("profile timeout_seconds must be a positive integer")
         executable = _trusted(profile.executable, subject, "executable")
         config = _trusted(profile.config, subject, "config")
         data_dir = profile.data_dir
@@ -120,7 +125,7 @@ def scan(
                 "TMPDIR": str(workdir),
                 **extra,
             }
-            done = runner(argv, env, workdir, profile.timeout_seconds)
+            done = runner(argv, env, workdir, timeout)
             findings = adapter.read(
                 done.returncode,
                 done.stdout.decode("utf-8"),

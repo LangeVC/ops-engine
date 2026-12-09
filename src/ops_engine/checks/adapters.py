@@ -13,6 +13,7 @@ OSV-Scanner 2.7.1. Neither tool has been run against these adapters yet.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -53,8 +54,22 @@ def _json(stdout: str) -> object:
         raise ScanError("tool output is not JSON") from exc
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# zerolog console lines: an optional time, then the level.
+_PROBLEM = re.compile(r"^\s*(?:\S+\s+)?(?:WRN|ERR|FTL|PNC)\b")
+# The one warning of a complete run (findingSummaryAndExit in cmd/root.go).
+_SUMMARY = re.compile(r"^\s*(?:\S+\s+)?WRN leaks found: \d+\s*$")
+
+
 class Betterleaks:
-    """Secrets in the files of the subject."""
+    """Secrets in the files of the subject.
+
+    Betterleaks skips an archive nested too deep, a broken archive or an
+    unreadable file with a log line only, and still exits 0. So any warning or
+    error it logs, other than its finding count, is an error here.
+    """
+
+    ARCHIVE_DEPTH = 8
 
     control_files = frozenset(
         {
@@ -80,6 +95,10 @@ class Betterleaks:
             "--ignore-gitleaks-allow",
             "--validation=false",
             "--redact=100",
+            f"--max-archive-depth={self.ARCHIVE_DEPTH}",
+            "--max-decode-depth=5",
+            # The skip warnings read() looks for must be written.
+            "--log-level=info",
             "--report-format=json",
             "--report-path=-",
             f"--exit-code={self.FOUND}",
@@ -93,6 +112,9 @@ class Betterleaks:
     ) -> list[Finding]:
         if returncode not in (0, self.FOUND):
             raise ScanError(f"betterleaks did not complete (exit {returncode})")
+        for line in _ANSI.sub("", stderr).splitlines():
+            if _PROBLEM.match(line) and not _SUMMARY.match(line):
+                raise ScanError("betterleaks warned, content may be unscanned")
         report = _json(stdout)
         if not isinstance(report, list):
             raise ScanError("betterleaks report is not a list")
@@ -130,6 +152,8 @@ class OsvScanner:
             # Without it a .gitignore in the subject hides a lockfile.
             "--no-ignore",
             "--no-call-analysis=go",
+            # Otherwise uncalled or unimportant results are printed with exit 0.
+            "--all-vulns",
             "--recursive",
             str(run.target),
         ], {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": str(run.data_dir)}
