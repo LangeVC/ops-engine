@@ -1,0 +1,316 @@
+"""SR-001: no mirror push overwrites commits the source never had.
+
+Real git against a local bare remote, no network. A destination branch is only
+replaced when its tip is an ancestor of the new tip, or is exactly the previous
+source tip (the webhook's ``before``, used as a lease). An existing tag is never
+moved. Every refused ref is audited once, naming ref, destination and both SHAs.
+"""
+
+import asyncio
+import subprocess
+
+import pytest
+
+from ops_engine.config_loader import Destination
+from ops_engine.modules import mirror as mirror_module
+from ops_engine.modules.mirror import MirrorHandler
+
+URL = "https://github.com/exampleorg/app.git"
+DEST = "dest=github:exampleorg/app"
+ZERO = "0" * 40
+MAIN = "refs/heads/main"
+
+
+class World:
+    """A source repository and one bare destination reached through ``URL``."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.source = tmp_path / "source"
+        self.dest = tmp_path / "dest.git"
+        self.other = tmp_path / "other"
+        self.source.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.dest), cwd=tmp_path)
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{self.dest}.insteadOf")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", URL)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=cwd or self.source, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def commit(self, name, cwd=None):
+        cwd = cwd or self.source
+        (cwd / name).write_text(f"{name}\n")
+        self.git("add", ".", cwd=cwd)
+        self.git("commit", "-q", "-m", name, cwd=cwd)
+        return self.git("rev-parse", "HEAD", cwd=cwd)
+
+    def seed(self, refspec=f"{MAIN}:{MAIN}"):
+        self.git("push", "-q", str(self.dest), refspec)
+
+    def foreign_commit(self, branch="main"):
+        """Someone commits straight to the destination."""
+        if not self.other.exists():
+            self.git("clone", "-q", str(self.dest), str(self.other), cwd=self.source)
+        self.git("fetch", "-q", "origin", cwd=self.other)
+        self.git("checkout", "-q", "-B", branch, f"origin/{branch}", cwd=self.other)
+        sha = self.commit(f"foreign-{branch}", cwd=self.other)
+        self.git("push", "-q", "origin", branch, cwd=self.other)
+        return sha
+
+    def tip(self, ref=MAIN):
+        return self.git("rev-parse", ref, cwd=self.dest)
+
+    def exists(self, ref):
+        return bool(self.git("for-each-ref", ref, cwd=self.dest))
+
+    def destinations(self, **extra):
+        return [
+            Destination(
+                forge="github", repo="exampleorg/app", role="mirror",
+                visibility="private", **extra,
+            )
+        ]
+
+    def event(self, ref, after, before=ZERO, **kw):
+        audit = []
+        asyncio.run(
+            MirrorHandler.push_event(
+                {"event_type": "push", "raw": {"ref": ref, "after": after, "before": before}},
+                self.destinations(), repo_dir=str(self.source), audit=audit, **kw,
+            )
+        )
+        return audit
+
+    def sync(self, **extra):
+        audit = []
+        asyncio.run(
+            MirrorHandler.sync_state(
+                f"file://{self.source}", self.destinations(**extra), audit=audit
+            )
+        )
+        return audit
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    return World(tmp_path, monkeypatch)
+
+
+def _refusals(audit):
+    return [l for l in audit if l.startswith(("mirror-refused", "mirror-ahead-kept"))]
+
+
+def _assert_one_refusal(audit, ref, source_sha, dest_sha):
+    refused = _refusals(audit)
+    assert len(refused) == 1, audit
+    line = refused[0]
+    assert f"ref={ref} " in line and f"{DEST} " in line
+    assert source_sha in line and dest_sha in line
+    assert [l for l in audit if f"ref={ref} " in l] == refused
+
+
+# -- criterion 1: a foreign commit survives both paths ------------------------
+
+
+@pytest.mark.parametrize("source_moved", [True, False], ids=["diverged", "ahead"])
+def test_event_push_keeps_a_foreign_commit(world, source_moved):
+    base = world.commit("a")
+    world.seed()
+    foreign = world.foreign_commit()
+    new = world.commit("b") if source_moved else base
+    audit = world.event(MAIN, new, before=base if source_moved else ZERO)
+    assert world.tip() == foreign
+    _assert_one_refusal(audit, MAIN, new, foreign)
+    assert not any(l.startswith("mirror-push") for l in audit)
+
+
+def test_full_sync_keeps_a_foreign_commit_on_a_diverged_branch(world):
+    world.commit("a")
+    world.seed()
+    foreign = world.foreign_commit()
+    new = world.commit("b")
+    audit = world.sync()
+    assert world.tip() == foreign
+    _assert_one_refusal(audit, MAIN, new, foreign)
+
+
+def test_full_sync_keeps_a_foreign_commit_on_an_ahead_branch(world):
+    base = world.commit("a")
+    world.seed()
+    foreign = world.foreign_commit()
+    audit = world.sync()
+    assert world.tip() == foreign
+    _assert_one_refusal(audit, MAIN, base, foreign)
+
+
+def test_full_sync_still_mirrors_the_other_refs_beside_a_refused_one(world):
+    world.commit("a")
+    world.seed()
+    world.git("branch", "feature")
+    world.git("push", "-q", str(world.dest), "feature")
+    foreign = world.foreign_commit()
+    world.commit("b")
+    world.git("checkout", "-q", "feature")
+    feature = world.commit("f")
+    world.git("tag", "v1")
+    world.git("branch", "fresh")
+    audit = world.sync()
+    assert world.tip() == foreign
+    assert world.tip("refs/heads/feature") == feature
+    assert world.tip("refs/heads/fresh") == feature
+    assert world.tip("refs/tags/v1") == feature
+    assert any(l.startswith("mirror-state-push") and l.endswith("exit=0") for l in audit)
+
+
+def test_event_push_fast_forwards_and_creates(world):
+    base = world.commit("a")
+    audit = world.event(MAIN, base)
+    assert world.tip() == base and audit[-1].endswith("exit=0")
+    new = world.commit("b")
+    audit = world.event(MAIN, new, before=base)
+    assert world.tip() == new and audit[-1].endswith("exit=0")
+
+
+def test_event_push_accepts_a_destination_that_is_behind_by_more_than_one_push(world):
+    world.commit("a")
+    world.seed()
+    middle = world.commit("b")
+    new = world.commit("c")
+    audit = world.event(MAIN, new, before=middle)
+    assert world.tip() == new and not _refusals(audit)
+
+
+# -- criterion 2: a rebased source branch still mirrors -----------------------
+
+
+def _rebase(world):
+    """Source main: a -> b, mirrored, then rewritten to a -> c."""
+    base = world.commit("a")
+    old = world.commit("b")
+    world.seed()
+    world.git("reset", "-q", "--hard", base)
+    return old, world.commit("c")
+
+
+def test_rebased_branch_mirrors_when_the_destination_holds_the_previous_tip(world):
+    old, new = _rebase(world)
+    audit = world.event(MAIN, new, before=old)
+    assert world.tip() == new
+    assert audit[-1].startswith("mirror-push") and audit[-1].endswith("exit=0")
+
+
+def test_rebased_branch_is_refused_when_the_destination_moved_past_the_previous_tip(world):
+    old, new = _rebase(world)
+    foreign = world.foreign_commit()
+    audit = world.event(MAIN, new, before=old)
+    assert world.tip() == foreign
+    _assert_one_refusal(audit, MAIN, new, foreign)
+
+
+def test_the_previous_tip_is_a_lease_a_commit_landing_before_the_push_survives(world):
+    old, new = _rebase(world)
+    landed = []
+
+    async def runner(argv, cwd):
+        if argv[1] == "push" and not landed:
+            landed.append(world.foreign_commit())
+        return await mirror_module._run_git(argv, cwd)
+
+    audit = world.event(MAIN, new, before=old, runner=runner)
+    assert world.tip() == landed[0]
+    assert audit[-1].startswith("mirror-push") and not audit[-1].endswith("exit=0")
+
+
+# -- criterion 3: one audit line per refusal; an existing tag never moves -----
+
+
+@pytest.mark.parametrize("path", ["event", "sync"])
+@pytest.mark.parametrize("annotated", [False, True], ids=["lightweight", "annotated"])
+def test_an_existing_tag_with_another_sha_is_refused(world, path, annotated):
+    world.commit("a")
+    tag_args = ["-a", "-m", "t"] if annotated else []
+    world.git("tag", *tag_args, "v1")
+    world.seed("refs/tags/v1:refs/tags/v1")
+    held = world.tip("refs/tags/v1")
+    new_commit = world.commit("b")  # a descendant: a tag still does not move
+    world.git("tag", "-f", *tag_args, "v1")
+    new = world.git("rev-parse", "refs/tags/v1")
+    if path == "event":
+        audit = world.event("refs/tags/v1", new, before=held)
+    else:
+        audit = world.sync()
+        assert world.tip() == new_commit
+    assert world.tip("refs/tags/v1") == held
+    _assert_one_refusal(audit, "refs/tags/v1", new, held)
+
+
+def test_an_unchanged_tag_is_not_a_refusal(world):
+    world.commit("a")
+    world.git("tag", "-a", "-m", "t", "v1")
+    tag = world.git("rev-parse", "refs/tags/v1")
+    assert world.event("refs/tags/v1", tag)[-1].endswith("exit=0")
+    assert not _refusals(world.event("refs/tags/v1", tag))
+    assert not _refusals(world.sync())
+    assert world.tip("refs/tags/v1") == tag
+
+
+def test_event_push_to_an_unreadable_destination_writes_nothing(world):
+    sha = world.commit("a")
+    calls = []
+
+    async def runner(argv, cwd):
+        calls.append(argv[1])
+        return (128, "") if argv[1] == "ls-remote" else (0, "")
+
+    audit = world.event(MAIN, sha, runner=runner)
+    assert "push" not in calls
+    assert len(audit) == 1 and "reason=destination-unreadable" in audit[0]
+
+
+def test_the_destination_is_read_with_the_push_credential(monkeypatch):
+    seen = []
+
+    async def fake_git(argv, cwd, *, env=None):
+        seen.append((argv[1], bool(env)))
+        return 0, ""
+
+    monkeypatch.setattr(mirror_module, "_run_git", fake_git)
+    asyncio.run(
+        MirrorHandler.push_event(
+            {"event_type": "push", "raw": {"ref": MAIN, "after": "a" * 40}},
+            [Destination(forge="github", repo="o/r", visibility="private")],
+            repo_dir="/x",
+            credentials={"github": "test-token"},
+        )
+    )
+    assert seen == [("ls-remote", True), ("push", True)]
+
+
+# -- the explicit opt-out stays narrow ----------------------------------------
+
+
+def test_overwrite_ahead_does_not_open_a_diverged_branch_or_a_tag(world):
+    world.commit("a")
+    world.git("tag", "v1")
+    world.seed()
+    world.seed("refs/tags/v1:refs/tags/v1")
+    held_tag = world.tip("refs/tags/v1")
+    foreign = world.foreign_commit()
+    world.commit("b")
+    world.git("tag", "-f", "v1")
+    audit = world.sync(overwrite_ahead=True)
+    assert world.tip() == foreign
+    assert world.tip("refs/tags/v1") == held_tag
+    assert len(_refusals(audit)) == 2
+
+
+def test_overwrite_ahead_still_rewinds_a_branch_that_is_strictly_ahead(world):
+    base = world.commit("a")
+    world.seed()
+    world.foreign_commit()
+    audit = world.sync(overwrite_ahead=True)
+    assert world.tip() == base and not _refusals(audit)
