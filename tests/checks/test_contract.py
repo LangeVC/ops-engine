@@ -146,7 +146,8 @@ def test_findings_fail_and_carry_no_matched_text(tmp_path, tool):
     report = _scan(tmp_path, tool, runner)
     assert report.verdict == "fail", report.reason
     assert all(f.rule and not f.path.startswith("/") for f in report.findings)
-    assert "PLANTED-SECRET-VALUE" not in report.model_dump_json()
+    assert "Fingerprint" not in report.model_dump_json()
+    assert "REDACTED" not in report.model_dump_json()
 
 
 @pytest.mark.parametrize(
@@ -261,9 +262,9 @@ def test_symlinks_are_content_not_a_way_out(tmp_path, tool):
 def test_a_renamed_file_is_reported_under_its_own_name(tmp_path):
     tool = TOOLS[0]
     root = _tree(tmp_path, {".gitleaksignore": "x"})
-    stdout = _sample(tool, "findings").replace("app.py", ".gitleaksignore.as-content")
+    stdout = _sample(tool, "findings").replace("/a.txt", "/.gitleaksignore.as-content")
     report = _scan(tmp_path, tool, Recorded(stdout, 3), Subject.tree(root))
-    assert report.findings[0].path == ".gitleaksignore", report.reason
+    assert [f.path for f in report.findings] == [".gitleaksignore", "b.txt", "c.txt"]
 
 
 def test_betterleaks_flags_close_the_known_ways_to_silence_it(tmp_path):
@@ -290,10 +291,18 @@ def test_osv_flags_close_the_known_ways_to_silence_it(tmp_path):
 
 
 def test_osv_malicious_and_unscored_findings(tmp_path):
+    # Real output of OSV-Scanner 2.7.1 (SR-015): a malicious package has an
+    # empty max_severity, an advisory has a score.
+    malicious = _scan(tmp_path, TOOLS[1], Recorded(_sample(TOOLS[1], "malicious"), 1))
+    assert [(f.rule, f.path, f.package, f.score) for f in malicious.findings] == [
+        ("MAL-2022-1153", "npm/package-lock.json", "atez", None),
+        ("MAL-2023-10", "pypi/requirements.txt", "security-util-py", None),
+    ]
     report = _scan(tmp_path, TOOLS[1], Recorded(_sample(TOOLS[1], "findings"), 1))
-    assert [(f.rule, f.score) for f in report.findings] == [
-        ("GHSA-test-0001", 9.8),
-        ("MAL-0000-1", None),
+    assert [(f.rule, f.package, f.score) for f in report.findings] == [
+        ("GHSA-22r3-9w55-cj54", "pkg", 6.6),
+        ("GHSA-37g9-w4hg-h9qr", "ws", 7.5),
+        ("GHSA-g7r4-m6w7-qqqr", "esbuild", 2.5),
     ]
 
 

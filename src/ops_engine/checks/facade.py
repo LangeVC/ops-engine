@@ -114,6 +114,10 @@ def _execute(
     argv, extra = adapter.command(invocation)
     env = _tool_environment(adapter, invocation.workdir, extra)
     if adapter.agentic:
+        # env reads a leading NAME=value as an assignment, also inside a path:
+        # ``env -i A=b /x/eq=dir/tool echo y`` runs ``echo y``.
+        if "=" in argv[0]:
+            raise ScanError("an agentic tool path may not contain '='")
         argv = [_ENV, "-i", *(f"{k}={v}" for k, v in env.items()), *argv]
     done = runner(argv, env, invocation.workdir, timeout)
     return (
@@ -197,6 +201,7 @@ def scan(
                 timeout,
             )
             findings = adapter.read(done.returncode, out, err, copy)
+        findings = sorted(findings, key=lambda finding: finding.sort_key())
         return report("fail" if findings else "pass", findings=findings)
     except ScanError as exc:
         return report("error", str(exc))

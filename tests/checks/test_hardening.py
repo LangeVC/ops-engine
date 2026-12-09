@@ -70,7 +70,8 @@ class Watching:
             )
         self.order.append("scan")
         self.scans.append(entry)
-        return ToolRun(self.scan_code, self.scan_stdout.encode(), b"")
+        stdout = self.scan_stdout.replace("@ROOT@", str(target))
+        return ToolRun(self.scan_code, stdout.encode(), b"")
 
 
 def _run(tmp_path, runner, config=None, name="betterleaks", subject=None):
@@ -200,12 +201,7 @@ def test_canary_error_names_no_secret(tmp_path):
 
 
 def test_findings_still_fail_when_the_canary_is_found(tmp_path):
-    runner = Watching(
-        scan_stdout=_sample(BETTERLEAKS, "findings").replace("@ROOT@", "/x"),
-        scan_code=3,
-    )
-    # The sample's File is outside the copy; a real run reports inside it.
-    runner.scan_stdout = runner.scan_stdout.replace("/x/app.py", "app.py")
+    runner = Watching(scan_stdout=_sample(BETTERLEAKS, "findings"), scan_code=3)
     report = _run(tmp_path, runner)
     assert report.verdict == "fail", report.reason
 
@@ -564,3 +560,75 @@ def test_a_tool_that_obeys_ignore_files_is_still_told_nothing_by_the_subject(
 
     done = subprocess.run([str(exe), str(plain)], capture_output=True, check=False)
     assert done.returncode == 0, "the stand-in does obey a loaded ignore file"
+
+
+# --- LOW-2: env reads NAME=value as an assignment, also in the program path ---
+
+
+def _profile_in(tmp_path, directory):
+    import hashlib
+    import stat
+
+    trusted = tmp_path / directory
+    trusted.mkdir()
+    tool = trusted / "tool"
+    tool.write_text("#!/bin/sh\necho RAN-THE-TOOL\n", encoding="utf-8")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    config = trusted / "config.toml"
+    config.write_text("# trusted\n", encoding="utf-8")
+    from ops_engine.checks import Profile
+
+    return Profile(
+        tool="dump",
+        executable=tool,
+        executable_sha256=hashlib.sha256(tool.read_bytes()).hexdigest(),
+        config=config,
+    )
+
+
+class Hijackable(Agentic):
+    """The reviewer's repro: with ``eq=dir`` in the path, ``env -i ... eq=dir/tool
+    echo HIJACKED`` runs ``echo HIJACKED``, not the pinned tool."""
+
+    def command(self, run):
+        return [str(run.executable), "echo", "HIJACKED"], {}
+
+
+def test_an_agentic_executable_path_with_an_equals_sign_is_refused(tmp_path):
+    from ops_engine.checks import Subject
+
+    adapter = Hijackable()
+    ADAPTERS["dump"] = adapter
+    try:
+        report = scan(Subject.tree(_tree(tmp_path)), _profile_in(tmp_path, "eq=dir"))
+    finally:
+        del ADAPTERS["dump"]
+    assert report.verdict == "error"
+    assert adapter.output is None, "nothing may have run, least of all echo"
+    assert "=" in (report.reason or "") or "executable" in (report.reason or "")
+
+
+def test_an_equals_sign_in_the_path_of_a_plain_tool_is_not_a_problem(tmp_path):
+    from ops_engine.checks import Subject
+
+    adapter = Dump()
+    ADAPTERS["dump"] = adapter
+    try:
+        report = scan(Subject.tree(_tree(tmp_path)), _profile_in(tmp_path, "eq=dir"))
+    finally:
+        del ADAPTERS["dump"]
+    assert report.verdict == "pass", report.reason
+    assert "RAN-THE-TOOL" in adapter.output
+
+
+def test_an_agentic_tool_in_an_ordinary_path_still_runs(tmp_path):
+    from ops_engine.checks import Subject
+
+    adapter = Hijackable()
+    ADAPTERS["dump"] = adapter
+    try:
+        report = scan(Subject.tree(_tree(tmp_path)), _profile_in(tmp_path, "plain"))
+    finally:
+        del ADAPTERS["dump"]
+    assert report.verdict == "pass", report.reason
+    assert adapter.output.strip() == "RAN-THE-TOOL", "env -i ran the pinned tool"
