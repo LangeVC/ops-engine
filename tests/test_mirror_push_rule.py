@@ -275,3 +275,32 @@ def test_real_git_branch_and_tag_reach_the_private_destination(tmp_path, monkeyp
         )
     )
     assert _has_ref(bare, "refs/tags/v1.2.3")
+
+
+# ── one repository declared twice: public or undeclared wins ─────────────────
+
+
+@pytest.mark.parametrize(
+    "visibility, role", [("public", "mirror"), ("public", "release"), ("", "release"), ("", "replica")]
+)
+def test_a_public_or_undeclared_duplicate_stops_the_private_alias(visibility, role):
+    cfg = RepoConfig(
+        destinations=[
+            Destination(forge="github", repo="langevc/Alias", role=role, visibility=visibility)
+        ],
+        mirror=MirrorConfig(enabled=True, github="LangeVC/alias", visibility="private"),
+        visibility_candidate_globs=["docs/**"],
+    )
+    assert mirror_push_destinations(cfg) == []
+    runner, audit = Runner(), []
+    assert _run(cfg, _event(), runner, audit) == []
+    assert runner.calls == []
+
+
+def test_a_public_alias_stops_the_private_destination():
+    cfg = RepoConfig(
+        destinations=[_private()],
+        mirror=MirrorConfig(enabled=True, github="LangeVC/priv", visibility="public"),
+        visibility_candidate_globs=["docs/**"],
+    )
+    assert mirror_push_destinations(cfg) == []

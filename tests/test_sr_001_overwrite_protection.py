@@ -12,7 +12,7 @@ import warnings
 
 import pytest
 
-from ops_engine.config_loader import Destination, RepoConfig
+from ops_engine.config_loader import Destination, MirrorConfig, RepoConfig
 from ops_engine.modules import mirror as mirror_module
 from ops_engine.modules.mirror import MirrorHandler
 
@@ -32,9 +32,16 @@ class World:
         self.source.mkdir()
         self.git("init", "-q", "-b", "main")
         self.git("init", "-q", "--bare", "-b", "main", str(self.dest), cwd=tmp_path)
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-        monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{self.dest}.insteadOf")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_0", URL)
+        self.monkeypatch, self.urls = monkeypatch, []
+        self.rewrite(URL)
+
+    def rewrite(self, url):
+        """Send ``url`` to the bare destination."""
+        index = len(self.urls)
+        self.urls.append(url)
+        self.monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(self.urls)))
+        self.monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", f"url.file://{self.dest}.insteadOf")
+        self.monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", url)
 
     def git(self, *args, cwd=None):
         return subprocess.run(
@@ -314,3 +321,88 @@ def test_the_removed_key_is_not_a_field_and_only_its_presence_warns():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         Destination(repo="o/r")
+
+
+# -- one repository declared twice: public or undeclared wins ------------------
+
+
+PLANNING = [".planning/**"]
+
+
+def _declared(visibility, role="mirror", repo="exampleorg/app"):
+    return Destination(forge="github", repo=repo, role=role, visibility=visibility)
+
+
+def _commit_planning(world):
+    (world.source / ".planning").mkdir()
+    return world.commit(".planning/plan.md")
+
+
+def _write(world, path, dests, sha):
+    audit = []
+    event = {"event_type": "push", "repo": "exampleorg/app", "raw": {"ref": MAIN, "after": sha}}
+    kwargs = dict(audit=audit, candidate_globs=PLANNING)
+    if path == "sync":
+        call = MirrorHandler.sync_state(f"file://{world.source}", dests, **kwargs)
+    elif path == "event":
+        call = MirrorHandler.push_event(event, dests, repo_dir=str(world.source), **kwargs)
+    else:
+        call = MirrorHandler.process_event(
+            None, event, MirrorConfig(enabled=True),
+            destinations=dests, repo_dir=str(world.source), **kwargs,
+        )
+    asyncio.run(call)
+    return audit
+
+
+@pytest.mark.parametrize("path", ["event", "sync", "process"])
+@pytest.mark.parametrize("private_first", [True, False])
+@pytest.mark.parametrize(
+    "other",
+    [("public", "mirror"), ("public", "release"), ("", "release")],
+    ids=["public-mirror", "public-release", "undeclared-release"],
+)
+def test_a_private_duplicate_does_not_open_the_gate(world, path, private_first, other):
+    sha = _commit_planning(world)
+    # Forges match owner and name without regard to case.
+    dests = [_declared("private"), _declared(*other, repo="ExampleOrg/App")]
+    if not private_first:
+        dests.reverse()
+    # Both spellings must reach the one bare repository.
+    world.rewrite("https://github.com/ExampleOrg/App.git")
+    audit = _write(world, path, dests, sha)
+    assert not world.exists(MAIN)
+    assert audit and all(l.startswith("mirror-refused") for l in audit)
+
+
+def test_a_private_declaration_of_another_repository_is_unaffected(world):
+    sha = _commit_planning(world)
+    audit = _write(
+        world, "event", [_declared("private"), _declared("public", "release", "exampleorg/other")], sha
+    )
+    assert world.tip() == sha and audit[-1].endswith("exit=0")
+
+
+def test_the_verify_path_writes_nothing_even_with_duplicates(world):
+    sha = _commit_planning(world)
+    calls = []
+
+    class Mirror:
+        async def get_latest_commit_sha(self, repo, branch):
+            return sha
+
+    async def runner(argv, cwd):
+        calls.append(argv)
+        return 0, ""
+
+    asyncio.run(
+        MirrorHandler.process_event(
+            Mirror(),
+            {"event_type": "push", "repo": "exampleorg/app", "raw": {"ref": MAIN, "after": sha}},
+            MirrorConfig(enabled=True, mirror_url="exampleorg/app", max_drift_seconds=0),
+            destinations=[_declared("private"), _declared("public")],
+            repo_dir=str(world.source),
+            runner=runner,
+        )
+    )
+    assert calls == []
