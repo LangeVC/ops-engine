@@ -37,8 +37,10 @@ from pydantic import ValidationError
 
 from ops_engine.config_loader import (
     OpsEngineConfig,
+    OpsYamlError,
     RepoConfig,
     load_config_file,
+    load_ops_yaml,
 )
 from ops_engine.modules import check_gate as cg
 
@@ -74,6 +76,7 @@ def status(
     direction="inbound",
     creator=BOT,
     rules=None,
+    nrules=None,
     version=1,
     created_at="2026-12-09T10:00:00Z",
     url="https://forge.example/checks/1",
@@ -81,6 +84,7 @@ def status(
     desc = f"ops-check/{version} subject={subject} direction={direction}"
     if rules is not None:
         desc += " rules=" + ",".join(rules)
+        desc += f" nrules={len(rules) if nrules is None else nrules}"
     return {
         "context": check,
         "state": state,
@@ -425,6 +429,171 @@ class TestWaivers:
         )
         d = gate(cfg, self.failing())
         assert d.allowed and d.would_block
+
+
+OLD = "2026-12-09T09:00:00Z"
+NEW = "2026-12-09T11:00:00Z"
+
+
+class TestNewestStatusDecides:
+    """A newer status the gate cannot read must not let an older pass decide."""
+
+    def older_pass(self):
+        return status("secrets", created_at=OLD)
+
+    def check(self, newer):
+        d = gate(repo(inbound={"mode": "enforce", "required": ["secrets"]}),
+                 [self.older_pass(), newer])
+        assert not d.allowed
+        assert reasons(d) == {"secrets": "unreadable"}
+
+    def test_newer_unknown_version_failure(self):
+        self.check(status("secrets", state="failure", version=2, created_at=NEW))
+
+    def test_newer_error_with_plain_text(self):
+        s = status("secrets", state="error", created_at=NEW)
+        s["description"] = "scanner crashed"
+        self.check(s)
+
+    def test_newer_pending_without_the_marker(self):
+        s = status("secrets", state="pending", created_at=NEW)
+        s["description"] = "running"
+        self.check(s)
+
+    def test_newer_failure_truncated_before_direction(self):
+        s = status("secrets", state="failure", created_at=NEW)
+        s["description"] = f"ops-check/1 subject={SHA}"
+        self.check(s)
+
+    def test_newer_failure_with_created_at_without_zone(self):
+        self.check(status("secrets", state="failure", created_at="2026-12-09T11:00:00"))
+
+    def test_newer_unreadable_state_value(self):
+        self.check(status("secrets", state="weird", created_at=NEW))
+
+    def test_newest_unreadable_wins_regardless_of_list_order(self):
+        bad = status("secrets", state="failure", version=2, created_at=NEW)
+        d = gate(repo(), [bad, self.older_pass(), status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+    def test_same_instant_conflict_takes_the_worse(self):
+        for order in ([status("secrets", state="failure"), status("secrets")],
+                      [status("secrets"), status("secrets", state="failure")]):
+            d = gate(repo(), order + [status("deps")])
+            assert reasons(d) == {"secrets": "failed"}
+
+    def test_older_unreadable_does_not_shadow_a_newer_readable_pass(self):
+        bad = status("secrets", state="failure", version=2, created_at=OLD)
+        good = status("secrets", created_at=NEW)
+        assert gate(repo(), [bad, good, status("deps")]).allowed
+
+    def test_newer_readable_verdict_for_another_subject_is_skipped(self):
+        other = status("secrets", state="failure", subject=OTHER_SHA, created_at=NEW)
+        assert gate(repo(), [self.older_pass(), other, status("deps")]).allowed
+
+    def test_duplicate_key_in_description_is_unreadable(self):
+        s = status("secrets")
+        s["description"] += f" subject={OTHER_SHA}"
+        d = gate(repo(), [s, status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+    def test_token_without_equals_is_unreadable(self):
+        s = status("secrets")
+        s["description"] += " stray"
+        d = gate(repo(), [s, status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+
+class TestLayer3CannotTouchChecks:
+    """.ops.yaml belongs to the repository under check; it must not edit its own gate."""
+
+    def l2(self):
+        return repo()
+
+    def l3(self, raw):
+        return RepoConfig.model_validate(raw, context={"defer_candidate_globs": True})
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            {"checks": None},
+            {"checks": checks_cfg(outbound={"mode": "observe", "required": ["secrets"]})},
+            {"checks": checks_cfg(waivers=[{
+                "check": "secrets", "rule": "r", "subject": SHA,
+                "reason": "self granted", "expires": "9999-01-01T00:00:00Z"}])},
+        ],
+        ids=["null", "observe", "self-waiver"],
+    )
+    def test_merge_refuses_checks_from_layer3(self, raw):
+        with pytest.raises(OpsYamlError):
+            self.l2().merge_layer3(self.l3(raw))
+
+    @pytest.mark.parametrize("body", ["checks: null\n", "checks:\n  identity: x\n"])
+    def test_loading_ops_yaml_refuses_checks(self, tmp_path, body):
+        (tmp_path / ".ops.yaml").write_text(body)
+        with pytest.raises(OpsYamlError):
+            load_ops_yaml(tmp_path)
+
+    def test_layer3_without_checks_keeps_layer2_gate(self):
+        merged = self.l2().merge_layer3(RepoConfig(github_name="x"))
+        assert merged.checks is not None and merged.checks.identity == BOT
+
+
+class TestRuleCount:
+    def w(self, rule):
+        return {"check": "secrets", "rule": rule, "subject": SHA,
+                "reason": "r", "expires": "2026-12-31T00:00:00Z"}
+
+    def test_truncated_rules_list_is_not_waived(self):
+        s = status("secrets", state="failure", rules=["a", "b"], nrules=3)
+        d = gate(repo(waivers=[self.w("a"), self.w("b")]), [s, status("deps")])
+        assert reasons(d) == {"secrets": "failed"}
+
+    def test_complete_rules_list_with_count_is_waived(self):
+        s = status("secrets", state="failure", rules=["a", "b"])
+        d = gate(repo(waivers=[self.w("a"), self.w("b")]), [s, status("deps")])
+        assert d.allowed
+
+    def test_rules_without_a_count_are_not_waived(self):
+        s = status("secrets", state="failure")
+        s["description"] += " rules=a"
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert reasons(d) == {"secrets": "failed"}
+
+    def test_count_more_than_listed_with_no_rules_is_not_waived(self):
+        s = status("secrets", state="failure")
+        s["description"] += " nrules=2"
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert reasons(d) == {"secrets": "failed"}
+
+    def test_count_fewer_than_listed_is_unreadable(self):
+        s = status("secrets", state="failure", rules=["a", "b"], nrules=1)
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+    def test_rule_id_with_a_space_makes_the_verdict_unreadable(self):
+        s = status("secrets", state="failure")
+        s["description"] += " rules=a b,c nrules=2"
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+    def test_non_numeric_count_is_unreadable(self):
+        s = status("secrets", state="failure")
+        s["description"] += " rules=a nrules=x"
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+
+class TestConfigHardening:
+    def test_blank_required_check_is_refused(self):
+        for bad in ("", "  "):
+            with pytest.raises(ValidationError):
+                repo(inbound={"mode": "enforce", "required": [bad]})
+
+    def test_checks_is_a_declared_section(self):
+        from ops_engine.config_loader import _DECLARED_SECTIONS, ChecksConfig
+
+        assert _DECLARED_SECTIONS["checks"] is ChecksConfig
 
 
 class TestBoundary:
