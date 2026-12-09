@@ -29,6 +29,9 @@ SAMPLES = Path(__file__).parent / "samples"
 SRC = Path(__file__).resolve().parents[2] / "src" / "ops_engine"
 
 
+CONFIGS = {"betterleaks": "[extend]\nuseDefault = true\n"}
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -54,12 +57,14 @@ def _profile(tmp_path: Path, name: str, script: str = "#!/bin/sh\n") -> Profile:
     executable.write_text(script, encoding="utf-8")
     executable.chmod(0o755)
     config = trusted / "config.toml"
-    config.write_text("# trusted\n", encoding="utf-8")
+    # Betterleaks has no rules at all unless its config extends the defaults.
+    config.write_text(CONFIGS.get(name, "# trusted\n"), encoding="utf-8")
     return Profile(
         tool=name,
         executable=executable,
         executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
         config=config,
+        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
         data_dir=trusted / "db",
     )
 
@@ -98,9 +103,27 @@ def _sample(tool: Tool, name: str) -> str:
     return (SAMPLES / tool.name / f"{name}.json").read_text(encoding="utf-8")
 
 
+def answers_canary(runner):
+    """Betterleaks is first run on its built-in canary: answer that run with
+    the recorded real output and leave every other run to ``runner``."""
+
+    def run(argv, env, cwd, timeout):
+        if Path(argv[-1]).name == "canary":
+            root = argv[-1]
+            text = (SAMPLES / "betterleaks" / "canary.json").read_text("utf-8")
+            return ToolRun(3, text.replace("@ROOT@", root).encode(), b"")
+        return runner(argv, env, cwd, timeout)
+
+    return run
+
+
 def _scan(tmp_path, under_test, runner, subject=None, **changes):
     profile = replace(_profile(tmp_path, under_test.name), **changes)
-    return scan(subject or Subject.tree(_tree(tmp_path)), profile, runner=runner)
+    return scan(
+        subject or Subject.tree(_tree(tmp_path)),
+        profile,
+        runner=answers_canary(runner),
+    )
 
 
 def test_every_adapter_is_under_contract():
@@ -124,7 +147,8 @@ def test_findings_fail_and_carry_no_matched_text(tmp_path, tool):
     report = _scan(tmp_path, tool, runner)
     assert report.verdict == "fail", report.reason
     assert all(f.rule and not f.path.startswith("/") for f in report.findings)
-    assert "PLANTED-SECRET-VALUE" not in report.model_dump_json()
+    assert "Fingerprint" not in report.model_dump_json()
+    assert "REDACTED" not in report.model_dump_json()
 
 
 @pytest.mark.parametrize(
@@ -182,9 +206,7 @@ def test_profile_must_not_come_from_the_subject(tmp_path, tool, field):
     root = _tree(tmp_path, {"app.py": "", "inside": "#!/bin/sh\n"})
     runner = Recorded(_sample(tool, "clean"))
     for value in (root / "inside", Path("relative"), tmp_path / "missing"):
-        report = _scan(
-            tmp_path, tool, runner, Subject.tree(root), **{field: value}
-        )
+        report = _scan(tmp_path, tool, runner, Subject.tree(root), **{field: value})
         assert (report.verdict, runner.calls) == ("error", 0), value
 
 
@@ -239,9 +261,9 @@ def test_symlinks_are_content_not_a_way_out(tmp_path, tool):
 def test_a_renamed_file_is_reported_under_its_own_name(tmp_path):
     tool = TOOLS[0]
     root = _tree(tmp_path, {".gitleaksignore": "x"})
-    stdout = _sample(tool, "findings").replace("app.py", ".gitleaksignore.as-content")
+    stdout = _sample(tool, "findings").replace("/a.txt", "/.gitleaksignore.as-content")
     report = _scan(tmp_path, tool, Recorded(stdout, 3), Subject.tree(root))
-    assert report.findings[0].path == ".gitleaksignore", report.reason
+    assert [f.path for f in report.findings] == [".gitleaksignore", "b.txt", "c.txt"]
 
 
 def test_betterleaks_flags_close_the_known_ways_to_silence_it(tmp_path):
@@ -249,13 +271,14 @@ def test_betterleaks_flags_close_the_known_ways_to_silence_it(tmp_path):
     _scan(tmp_path, TOOLS[0], runner)
     for flag in (
         "--ignore-gitleaks-allow",
-        "--gitleaks-ignore-path",
         "--validation=false",
         "--redact=100",
         "--exit-code=3",
     ):
         assert flag in runner.argv
     assert "--unsafe-auto-load-config" not in runner.argv
+    # SR-015 M2: it does nothing, the copy rename is the control.
+    assert "--gitleaks-ignore-path" not in runner.argv
 
 
 def test_osv_flags_close_the_known_ways_to_silence_it(tmp_path):
@@ -267,10 +290,18 @@ def test_osv_flags_close_the_known_ways_to_silence_it(tmp_path):
 
 
 def test_osv_malicious_and_unscored_findings(tmp_path):
+    # Real output of OSV-Scanner 2.7.1 (SR-015): a malicious package has an
+    # empty max_severity, an advisory has a score.
+    malicious = _scan(tmp_path, TOOLS[1], Recorded(_sample(TOOLS[1], "malicious"), 1))
+    assert [(f.rule, f.path, f.package, f.score) for f in malicious.findings] == [
+        ("MAL-2022-1153", "npm/package-lock.json", "atez", None),
+        ("MAL-2023-10", "pypi/requirements.txt", "security-util-py", None),
+    ]
     report = _scan(tmp_path, TOOLS[1], Recorded(_sample(TOOLS[1], "findings"), 1))
-    assert [(f.rule, f.score) for f in report.findings] == [
-        ("GHSA-test-0001", 9.8),
-        ("MAL-0000-1", None),
+    assert [(f.rule, f.package, f.score) for f in report.findings] == [
+        ("GHSA-22r3-9w55-cj54", "pkg", 6.6),
+        ("GHSA-37g9-w4hg-h9qr", "ws", 7.5),
+        ("GHSA-g7r4-m6w7-qqqr", "esbuild", 2.5),
     ]
 
 
@@ -290,8 +321,20 @@ def test_osv_without_a_database_is_an_error(tmp_path):
 
 def _git(root: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@invalid",
-         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -356,9 +399,20 @@ def test_file_subject_is_pinned_by_digest(tmp_path, tool):
 # --- the default runner, with a stand-in executable ---------------------------
 
 
+# Finds the canary like the real tool, finds nothing else.
+BETTERLEAKS_STUB = """#!/bin/sh
+for last; do :; done
+if [ "$(basename "$last")" = canary ]; then
+  printf '[{"RuleID":"github-pat","StartLine":1,"File":"%s/canary.txt"}]' "$last"
+  echo "WRN leaks found: 1" >&2
+  exit 3
+fi
+echo '[]'
+"""
+
+
 def test_default_runner_reaches_a_real_process(tmp_path):
-    script = "#!/bin/sh\necho '[]'\n"
-    profile = _profile(tmp_path, "betterleaks", script)
+    profile = _profile(tmp_path, "betterleaks", BETTERLEAKS_STUB)
     report = scan(Subject.tree(_tree(tmp_path)), profile)
     assert report.verdict == "pass", report.reason
 
@@ -367,9 +421,7 @@ def test_default_runner_reaches_a_real_process(tmp_path):
 
 
 def test_report_round_trips_and_ignores_new_optional_fields(tmp_path, tool):
-    report = _scan(
-        tmp_path, tool, Recorded(_sample(tool, "findings"), tool.found_exit)
-    )
+    report = _scan(tmp_path, tool, Recorded(_sample(tool, "findings"), tool.found_exit))
     data = json.loads(report.model_dump_json())
     assert load_report(json.dumps(data | {"added_later": 1})) == report
 

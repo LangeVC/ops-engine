@@ -1,0 +1,216 @@
+{
+ "results": [
+  {
+   "source": {
+    "path": "@ROOT@/npm/package-lock.json",
+    "type": "lockfile"
+   },
+   "packages": [
+    {
+     "package": {
+      "name": "atez",
+      "version": "1.0.0",
+      "ecosystem": "npm",
+      "purl": "pkg:npm/atez@1.0.0?source=PUBLIC_REGISTRY"
+     },
+     "groups": [
+      {
+       "ids": [
+        "MAL-2022-1153"
+       ],
+       "aliases": [
+        "GHSA-j838-jm89-jv2x",
+        "MAL-2022-1153"
+       ],
+       "max_severity": ""
+      }
+     ],
+     "vulnerabilities": [
+      {
+       "affected": [
+        {
+         "database_specific": {
+          "cwes": [
+           {
+            "cweId": "CWE-506",
+            "description": "The product contains code that appears to be malicious in nature.",
+            "name": "Embedded Malicious Code"
+           }
+          ],
+          "source": "https://github.com/ossf/malicious-packages/blob/main/osv/malicious/npm/atez/MAL-2022-1153.json"
+         },
+         "package": {
+          "ecosystem": "npm",
+          "name": "atez",
+          "purl": "pkg:npm/atez"
+         },
+         "ranges": [
+          {
+           "events": [
+            {
+             "introduced": "0"
+            }
+           ],
+           "type": "SEMVER"
+          }
+         ],
+         "versions": [
+          "1.0.0"
+         ]
+        }
+       ],
+       "aliases": [
+        "GHSA-j838-jm89-jv2x"
+       ],
+       "credits": [
+        {
+         "contact": [
+          "https://www.reversinglabs.com"
+         ],
+         "name": "ReversingLabs",
+         "type": "FINDER"
+        }
+       ],
+       "database_specific": {
+        "malicious-packages-origins": [
+         {
+          "id": "GHSA-j838-jm89-jv2x",
+          "import_time": "2023-07-30T21:58:14.964845471Z",
+          "modified_time": "2022-07-06T18:59:10Z",
+          "ranges": [
+           {
+            "events": [
+             {
+              "introduced": "0"
+             }
+            ],
+            "type": "SEMVER"
+           }
+          ],
+          "sha256": "6ffef2ffaef79218fb7af85f19b1de8c934a145820a5bd20d3018e687e2f7587",
+          "source": "ghsa-malware"
+         },
+         {
+          "id": "RLMA-2024-00371",
+          "import_time": "2024-06-28T02:41:57.590314734Z",
+          "modified_time": "2024-06-25T12:28:35Z",
+          "sha256": "bcafb82d985d90dedcb29c5d5378a8faf6cd551b66fd50fce330998cc95dad92",
+          "source": "reversing-labs",
+          "versions": [
+           "1.0.0"
+          ]
+         }
+        ]
+       },
+       "details": "\n---\n_-= Per source details. Do not edit below this line.=-_\n\n## Source: ghsa-malware (6ffef2ffaef79218fb7af85f19b1de8c934a145820a5bd20d3018e687e2f7587)\nAny computer that has this package installed or running should be considered fully compromised. All secrets and keys stored on that computer should be rotated immediately from a different computer. The package should be removed, but as full control of the computer may have been given to an outside entity, there is no guarantee that removing the package will remove all malicious software resulting from installing it.\n",
+       "id": "MAL-2022-1153",
+       "modified": "2024-06-28T02:53:15Z",
+       "published": "2022-07-06T18:59:09Z",
+       "references": [
+        {
+         "type": "ADVISORY",
+         "url": "https://github.com/advisories/GHSA-j838-jm89-jv2x"
+        },
+        {
+         "type": "ARTICLE",
+         "url": "https://www.reversinglabs.com/blog/iconburst-npm-software-supply-chain-attack-grabs-data-from-apps-websites"
+        }
+       ],
+       "schema_version": "1.7.3",
+       "summary": "Malicious code in atez (npm)"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "source": {
+    "path": "@ROOT@/pypi/requirements.txt",
+    "type": "lockfile"
+   },
+   "packages": [
+    {
+     "package": {
+      "name": "security-util-py",
+      "version": "0.0.6",
+      "ecosystem": "PyPI",
+      "purl": "pkg:pypi/security-util-py@0.0.6"
+     },
+     "groups": [
+      {
+       "ids": [
+        "MAL-2023-10"
+       ],
+       "aliases": [
+        "MAL-2023-10"
+       ],
+       "max_severity": ""
+      }
+     ],
+     "vulnerabilities": [
+      {
+       "affected": [
+        {
+         "database_specific": {
+          "source": "https://github.com/ossf/malicious-packages/blob/main/osv/malicious/pypi/security-util-py/MAL-2023-10.json"
+         },
+         "package": {
+          "ecosystem": "PyPI",
+          "name": "security-util-py",
+          "purl": "pkg:pypi/security-util-py"
+         },
+         "versions": [
+          "0.0.6",
+          "0.0.5"
+         ]
+        }
+       ],
+       "credits": [
+        {
+         "contact": [
+          "https://github.com/ossf/package-analysis",
+          "https://openssf.slack.com/channels/package_analysis"
+         ],
+         "name": "OpenSSF: Package Analysis",
+         "type": "FINDER"
+        }
+       ],
+       "database_specific": {
+        "malicious-packages-origins": [
+         {
+          "import_time": "2023-06-30T03:53:56.772443501Z",
+          "sha256": "2309de1524c064d7eba8b0c288762426955241d23e00eaaeca7766758ab9054e",
+          "source": "ossf-package-analysis",
+          "versions": [
+           "0.0.6"
+          ]
+         },
+         {
+          "import_time": "2023-06-30T03:53:56.482182988Z",
+          "sha256": "df58e34d41587331b9bb04d8a78a41336014b6117cfbd35d3880435143f9978d",
+          "source": "ossf-package-analysis",
+          "versions": [
+           "0.0.5"
+          ]
+         }
+        ]
+       },
+       "details": "\n---\n_-= Per source details. Do not edit below this line.=-_\n\n## Source: ossf-package-analysis (2309de1524c064d7eba8b0c288762426955241d23e00eaaeca7766758ab9054e)\nThe OpenSSF Package Analysis project identified 'security-util-py' @ 0.0.6 (pypi) as malicious.\n\nIt is considered malicious because:\n- The package communicates with a domain associated with malicious activity.\n",
+       "id": "MAL-2023-10",
+       "modified": "2023-06-30T04:37:29Z",
+       "published": "2023-05-15T12:11:04Z",
+       "schema_version": "1.7.3",
+       "summary": "Malicious code in security-util-py (PyPI)"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "experimental_config": {
+  "licenses": {
+   "summary": false,
+   "allowlist": null
+  }
+ }
+}
