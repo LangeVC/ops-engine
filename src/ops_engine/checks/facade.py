@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .adapters import ADAPTERS, Invocation
 from .report import SCHEMA_VERSION, ScanReport, SubjectRef, ToolRef
-from .subject import ScanError, Subject, materialise
+from .subject import ScanCopy, ScanError, Subject, materialise
 
 
 @dataclass(frozen=True)
@@ -75,6 +75,78 @@ def _trusted(path: Path, subject: Subject, label: str) -> Path:
     return resolved
 
 
+# The whole environment of a tool. An adapter adds its own variables on top and
+# may replace none of these.
+BASE_ENV = ("PATH", "HOME", "TMPDIR")
+_ENV = "/usr/bin/env"
+
+
+def _tool_environment(adapter, workdir: Path, extra: dict[str, str]) -> dict[str, str]:
+    clash = sorted(set(extra) & set(BASE_ENV))
+    if clash:
+        raise ScanError(f"adapter may not set {clash[0]}")
+    if adapter.agentic:
+        for key in extra:
+            if key.upper().startswith("DOCKER") or key.upper() == "CONTAINER_HOST":
+                raise ScanError("an agentic tool gets no container socket variable")
+            if key not in adapter.env_allowlist:
+                raise ScanError(f"{key} is not in the allowlist of the tool")
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(workdir),
+        "TMPDIR": str(workdir),
+        **extra,
+    }
+
+
+def _execute(
+    adapter,
+    runner: Runner,
+    invocation: Invocation,
+    timeout: int,
+) -> tuple[ToolRun, str, str]:
+    """One tool process: argv and environment are decided here, not by the adapter.
+
+    An agentic tool is started through ``env -i`` with exactly the allowlisted
+    variables, so a runner that hands over its own environment still cannot
+    leak it (a Docker socket variable, tokens) into a tool that acts on its own.
+    """
+    argv, extra = adapter.command(invocation)
+    env = _tool_environment(adapter, invocation.workdir, extra)
+    if adapter.agentic:
+        argv = [_ENV, "-i", *(f"{k}={v}" for k, v in env.items()), *argv]
+    done = runner(argv, env, invocation.workdir, timeout)
+    return (
+        done,
+        done.stdout.decode("utf-8"),
+        done.stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def _prove_canary(adapter, runner, executable, config, data_dir, base, timeout):
+    """The tool must find a known secret with this config before it judges a
+    subject. A tool that cannot has no rules, and its ``pass`` means nothing."""
+    if not adapter.canary_files:
+        return
+    root = base / "canary"
+    root.mkdir()
+    for name, text in adapter.canary_files.items():
+        (root / name).write_text(text, encoding="utf-8")
+    workdir = base / "canary-work"
+    workdir.mkdir()
+    done, out, err = _execute(
+        adapter,
+        runner,
+        Invocation(executable, config, data_dir, workdir, root),
+        timeout,
+    )
+    findings = adapter.read(
+        done.returncode, out, err, ScanCopy(root=root, identity="canary", renamed={})
+    )
+    if not adapter.canary_found(findings):
+        raise ScanError("canary not detected, the tool would pass what it cannot see")
+
+
 def scan(
     subject: Subject, profile: Profile, *, runner: Runner = run_process
 ) -> ScanReport:
@@ -109,29 +181,22 @@ def scan(
         tool["config_sha256"] = _digest(config)
         if tool["executable_sha256"] != profile.executable_sha256:
             raise ScanError("executable does not match the pinned digest")
+        adapter.validate_config(config)
 
         with tempfile.TemporaryDirectory(prefix="scan-") as temporary:
             base = Path(temporary).resolve()
             copy = materialise(subject, base / "subject", adapter.control_files)
             identity = copy.identity
+            _prove_canary(adapter, runner, executable, config, data_dir, base, timeout)
             workdir = base / "work"
             workdir.mkdir()
-            argv, extra = adapter.command(
-                Invocation(executable, config, data_dir, workdir, copy.root)
+            done, out, err = _execute(
+                adapter,
+                runner,
+                Invocation(executable, config, data_dir, workdir, copy.root),
+                timeout,
             )
-            env = {
-                "PATH": "/usr/bin:/bin",
-                "HOME": str(workdir),
-                "TMPDIR": str(workdir),
-                **extra,
-            }
-            done = runner(argv, env, workdir, timeout)
-            findings = adapter.read(
-                done.returncode,
-                done.stdout.decode("utf-8"),
-                done.stderr.decode("utf-8", errors="replace"),
-                copy,
-            )
+            findings = adapter.read(done.returncode, out, err, copy)
         return report("fail" if findings else "pass", findings=findings)
     except ScanError as exc:
         return report("error", str(exc))

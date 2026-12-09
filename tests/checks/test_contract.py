@@ -29,6 +29,9 @@ SAMPLES = Path(__file__).parent / "samples"
 SRC = Path(__file__).resolve().parents[2] / "src" / "ops_engine"
 
 
+CONFIGS = {"betterleaks": "[extend]\nuseDefault = true\n"}
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -54,7 +57,8 @@ def _profile(tmp_path: Path, name: str, script: str = "#!/bin/sh\n") -> Profile:
     executable.write_text(script, encoding="utf-8")
     executable.chmod(0o755)
     config = trusted / "config.toml"
-    config.write_text("# trusted\n", encoding="utf-8")
+    # Betterleaks has no rules at all unless its config extends the defaults.
+    config.write_text(CONFIGS.get(name, "# trusted\n"), encoding="utf-8")
     return Profile(
         tool=name,
         executable=executable,
@@ -98,9 +102,27 @@ def _sample(tool: Tool, name: str) -> str:
     return (SAMPLES / tool.name / f"{name}.json").read_text(encoding="utf-8")
 
 
+def answers_canary(runner):
+    """Betterleaks is first run on its built-in canary: answer that run with
+    the recorded real output and leave every other run to ``runner``."""
+
+    def run(argv, env, cwd, timeout):
+        if Path(argv[-1]).name == "canary":
+            root = argv[-1]
+            text = (SAMPLES / "betterleaks" / "canary.json").read_text("utf-8")
+            return ToolRun(3, text.replace("@ROOT@", root).encode(), b"")
+        return runner(argv, env, cwd, timeout)
+
+    return run
+
+
 def _scan(tmp_path, under_test, runner, subject=None, **changes):
     profile = replace(_profile(tmp_path, under_test.name), **changes)
-    return scan(subject or Subject.tree(_tree(tmp_path)), profile, runner=runner)
+    return scan(
+        subject or Subject.tree(_tree(tmp_path)),
+        profile,
+        runner=answers_canary(runner),
+    )
 
 
 def test_every_adapter_is_under_contract():
@@ -249,13 +271,14 @@ def test_betterleaks_flags_close_the_known_ways_to_silence_it(tmp_path):
     _scan(tmp_path, TOOLS[0], runner)
     for flag in (
         "--ignore-gitleaks-allow",
-        "--gitleaks-ignore-path",
         "--validation=false",
         "--redact=100",
         "--exit-code=3",
     ):
         assert flag in runner.argv
     assert "--unsafe-auto-load-config" not in runner.argv
+    # SR-015 M2: it does nothing, the copy rename is the control.
+    assert "--gitleaks-ignore-path" not in runner.argv
 
 
 def test_osv_flags_close_the_known_ways_to_silence_it(tmp_path):
@@ -356,9 +379,20 @@ def test_file_subject_is_pinned_by_digest(tmp_path, tool):
 # --- the default runner, with a stand-in executable ---------------------------
 
 
+# Finds the canary like the real tool, finds nothing else.
+BETTERLEAKS_STUB = """#!/bin/sh
+for last; do :; done
+if [ "$(basename "$last")" = canary ]; then
+  printf '[{"RuleID":"github-pat","StartLine":1,"File":"%s/canary.txt"}]' "$last"
+  echo "WRN leaks found: 1" >&2
+  exit 3
+fi
+echo '[]'
+"""
+
+
 def test_default_runner_reaches_a_real_process(tmp_path):
-    script = "#!/bin/sh\necho '[]'\n"
-    profile = _profile(tmp_path, "betterleaks", script)
+    profile = _profile(tmp_path, "betterleaks", BETTERLEAKS_STUB)
     report = scan(Subject.tree(_tree(tmp_path)), profile)
     assert report.verdict == "pass", report.reason
 

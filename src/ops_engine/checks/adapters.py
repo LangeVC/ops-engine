@@ -14,12 +14,21 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from .report import Finding
 from .subject import ScanCopy, ScanError
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - the package supports 3.10
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,15 @@ class Invocation:
 class Adapter(Protocol):
     # File names the tool would obey if it found them in the subject.
     control_files: frozenset[str]
+    # Files of a known secret the tool must find with this config, before it is
+    # trusted with the subject. Empty: the tool has no canary.
+    canary_files: dict[str, str]
+    # An agentic tool runs under ``env -i`` and may add only these variables.
+    agentic: bool
+    env_allowlist: frozenset[str]
+
+    def validate_config(self, config: Path) -> None:
+        """Raise ``ScanError`` for a config that would make the tool blind."""
 
     def command(self, run: Invocation) -> tuple[list[str], dict[str, str]]:
         """The argument vector and the extra environment."""
@@ -81,17 +99,45 @@ class Betterleaks:
     )
     # Not the default 1: Betterleaks also exits 1 after a partial scan.
     FOUND = 3
+    agentic = False
+    env_allowlist: frozenset[str] = frozenset()
+
+    # SR-015 M1: a config without ``[extend] useDefault = true`` has zero rules,
+    # and a scan with it passes. The canary is a GitHub token shape that
+    # a default rule (github-pat) must find, in a file of its own. The token is
+    # split so no scanner reading this source reports it.
+    CANARY_RULE = "github-pat"
+    CANARY_FILE = "canary.txt"
+    canary_files: ClassVar[dict[str, str]] = {
+        CANARY_FILE: "token = " + "ghp_rxHnieadJQFHBf48" + "xJdSRtlYyQ8xl19eryC3" + "\n"
+    }
+
+    def validate_config(self, config: Path) -> None:
+        refusal = "betterleaks config must contain [extend] useDefault = true"
+        if tomllib is None:
+            raise ScanError(f"{refusal} (cannot be checked before Python 3.11)")
+        try:
+            parsed = tomllib.loads(config.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:  # TOMLDecodeError, bad UTF-8
+            raise ScanError(f"{refusal} (config is unreadable)") from exc
+        extend = parsed.get("extend")
+        if not isinstance(extend, dict) or extend.get("useDefault") is not True:
+            raise ScanError(refusal)
+
+    def canary_found(self, findings: list[Finding]) -> bool:
+        return any(
+            f.rule == self.CANARY_RULE and f.path == self.CANARY_FILE for f in findings
+        )
 
     def command(self, run: Invocation) -> tuple[list[str], dict[str, str]]:
-        ignore = run.workdir / "empty-ignore"
-        ignore.touch()
+        # No --gitleaks-ignore-path: measured in SR-015 (M2), the tool still
+        # loads .gitleaksignore and .betterleaksignore from the target. The
+        # real control is the rename of control_files in the scan copy.
         return [
             str(run.executable),
             "dir",
             "--config",
             str(run.config),
-            "--gitleaks-ignore-path",
-            str(ignore),
             "--ignore-gitleaks-allow",
             "--validation=false",
             "--redact=100",
@@ -138,6 +184,12 @@ class OsvScanner:
     """Known vulnerable and known malicious dependencies, offline."""
 
     control_files = frozenset({"osv-scanner.toml"})
+    canary_files: ClassVar[dict[str, str]] = {}
+    agentic = False
+    env_allowlist: frozenset[str] = frozenset()
+
+    def validate_config(self, config: Path) -> None:
+        return None
 
     def command(self, run: Invocation) -> tuple[list[str], dict[str, str]]:
         if run.data_dir is None:

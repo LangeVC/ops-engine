@@ -10,3 +10,8 @@ Sample tool output for the adapter contract tests.
 
 `@ROOT@` stands for the directory of the scan copy. Replace these files with
 output of the pinned versions when SR-015 runs them.
+
+`betterleaks/canary.json` is the exception: it is the output of a real
+Betterleaks 1.10.1 run with the default rules (SR-015, `bl-ignorefile-defaultcfg`),
+with the scan path replaced by `@ROOT@/canary.txt`. It is what the canary run of
+the facade must produce.
