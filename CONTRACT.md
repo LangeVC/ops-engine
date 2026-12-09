@@ -7,7 +7,7 @@ the top-level package:
 from ops_engine import <name>
 ```
 
-As of this contract, `ops_engine.__all__` declares 46 names. Every name is
+As of this contract, `ops_engine.__all__` declares 48 names. Every name is
 classified below as either **contract** (consumers may rely on it) or
 **internal** (exposed only because Python has no hard privacy; not a promise).
 
@@ -40,7 +40,7 @@ mirror-destination methods named in prose below, the ones whose semantics are
 promised. Other methods on public classes are not signature-guarded here.
 
 By the same line, a model declared `contract: true` promises the **name**, not
-the **shape**. `MirrorConfig` is one of the 46 exports and is classified
+the **shape**. `MirrorConfig` is one of the 48 exports and is classified
 `contract: true` by name only: the `methods` array above gates the
 mirror-destination methods on `MirrorHandler`, not the fields of any model. A
 consumer may rely on the name `MirrorConfig` remaining importable and classified
@@ -101,7 +101,9 @@ of scope for this revision.
     {"name": "push_canonical_tag",             "kind": "function", "contract": true},
     {"name": "MirrorTagIdentity",             "kind": "class",    "contract": true},
     {"name": "MirrorTagIdentityError",        "kind": "class",    "contract": true},
-    {"name": "ReconcileHandler",              "kind": "class",    "contract": true}
+    {"name": "ReconcileHandler",              "kind": "class",    "contract": true},
+    {"name": "mirror_push_destinations",      "kind": "function", "contract": true},
+    {"name": "push_repo_event",               "kind": "function", "contract": true}
   ],
   "methods": [
     {
@@ -349,9 +351,16 @@ async push_canonical_tag(repo_dir, tag_name, canonical_url, canonical_token, mir
 
 It reads the canonical tag's object and peel from `canonical_url` with
 `canonical_token` (`git ls-remote`, never the local clone), restores the local
-ref `refs/tags/<tag_name>` in `repo_dir` to that object, pushes the object
-(`<sha>:refs/tags/<tag_name>`) to `mirror_remote`, and reads the mirror back,
-comparing object and peel. An annotated canonical tag arrives as the same
+ref `refs/tags/<tag_name>` in `repo_dir` to that object, reads the tag on
+`mirror_remote`, pushes the object (`<sha>:refs/tags/<tag_name>`) there, and
+reads the mirror back, comparing object and peel. **An existing mirror tag is
+never moved to another commit.** The push carries
+`--force-with-lease=refs/tags/<tag_name>:<object read>` and never `--force`: an
+absent tag must still be absent; a tag that peels to the canonical commit has
+its object replaced (a lightweight tag by the annotated one) only while it still
+holds the object read; a tag on another commit is refused with
+`MirrorTagExistsError`, naming both objects, and nothing is pushed. A mirror
+that cannot be read is refused with `MirrorPushError`. An annotated canonical tag arrives as the same
 annotated object on the mirror, never as a lightweight tag; a lightweight
 canonical tag stays lightweight. `mirror_remote` is used token-free; the mirror credential (`mirror_token`)
 travels through the environment (GIT_CONFIG_COUNT / http.extraHeader), never
@@ -844,6 +853,11 @@ already force-pushes the canonical tag ref, but it runs on its own schedule and
 the release step can publish first. v3.4.0's mirror tag landed on the commit
 whose `pyproject` read 3.3.0; a real `pip install` from that tag delivered
 3.4.0's release name and 3.3.0's code.
+
+The never-moved rule of `push_canonical_tag` (see "Mirror tag identity") and of
+the engine's mirror pushes does **not** cover the two workflow files of this
+repository: the step below and `mirror.yml` still push the tag with `--force`,
+so they can move an existing mirror tag.
 
 The release workflow closes the race itself, in the `Create Release` step of
 `.forgejo/workflows/forgejo-release.yml`, with two real-git operations (run via

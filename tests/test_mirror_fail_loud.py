@@ -105,10 +105,10 @@ class _Forge:
 
 
 class _SyncRunner:
-    """Fake git: canonical main=CSHA, mirror main=MSHA, mirror ahead or diverged."""
+    """Fake git: canonical main=CSHA, mirror main=MSHA; ahead, behind or diverged."""
 
-    def __init__(self, mirror, ahead, clone_code=0, push_code=0):
-        self.mirror, self.ahead = mirror, ahead
+    def __init__(self, mirror, ahead, clone_code=0, push_code=0, behind=False):
+        self.mirror, self.ahead, self.behind = mirror, ahead, behind
         self.clone_code, self.push_code = clone_code, push_code
         self.calls = []
 
@@ -124,11 +124,12 @@ class _SyncRunner:
                 return 0, f"refs/heads/main {CSHA}\n"
             return 0, "refs/heads/main\n"
         if verb == "merge-base":
-            return (0 if self.ahead else 1), ""
+            related = self.ahead if argv[3] == CSHA else self.behind
+            return (0 if related else 1), ""
         if verb == "push":
             touches_main = any(
-                a in ("+refs/heads/*:refs/heads/*", "+refs/heads/main:refs/heads/main")
-                for a in argv[3:]
+                a in ("refs/heads/*:refs/heads/*", "refs/heads/main:refs/heads/main")
+                for a in argv[2:]
             )
             if self.push_code == 0 and touches_main:
                 self.mirror.branches["main"] = CSHA
@@ -156,34 +157,25 @@ def test_ahead_mirror_keeps_its_commits_by_default():
     runner = _SyncRunner(mirror, ahead=True)
     rep, audit = _cycle(runner, mirror, _dest())
     assert mirror.branches["main"] == MSHA
-    assert all("+refs/heads/main:refs/heads/main" not in a and "+refs/heads/*:refs/heads/*" not in a
+    assert all("refs/heads/main:refs/heads/main" not in a and "refs/heads/*:refs/heads/*" not in a
                for a in runner.pushes())
     assert any(l.startswith("mirror-ahead-kept ref=refs/heads/main") for l in audit)
     assert rep.ahead and not rep.behind and not rep.green
 
 
-def test_ahead_mirror_is_overwritten_only_with_the_explicit_option():
-    assert Destination(forge="github", repo="o/r").overwrite_ahead is False
-    mirror = _Forge({"main": MSHA})
-    runner = _SyncRunner(mirror, ahead=True)
-    dest = _dest().model_copy(update={"overwrite_ahead": True})
-    rep, _audit = _cycle(runner, mirror, dest)
-    assert mirror.branches["main"] == CSHA
-    assert len(runner.pushes()) == 1
-    assert rep.green
-
-
-def test_diverged_mirror_is_still_overwritten_by_default():
+def test_diverged_mirror_keeps_its_commits():
     mirror = _Forge({"main": MSHA})
     runner = _SyncRunner(mirror, ahead=False)
-    rep, _audit = _cycle(runner, mirror, _dest())
-    assert mirror.branches["main"] == CSHA
-    assert rep.green
+    rep, audit = _cycle(runner, mirror, _dest())
+    assert mirror.branches["main"] == MSHA
+    assert runner.pushes() == []
+    assert any(l.startswith("mirror-refused ref=refs/heads/main") for l in audit)
+    assert rep.behind and not rep.green
 
 
 def test_failed_push_makes_the_result_red_and_distinct_from_behind():
     mirror = _Forge({"main": MSHA})
-    runner = _SyncRunner(mirror, ahead=False, push_code=1)
+    runner = _SyncRunner(mirror, ahead=False, push_code=1, behind=True)
     rep, _audit = _cycle(runner, mirror, _dest())
     assert rep.failed and rep.behind
     assert not rep.green
@@ -210,14 +202,6 @@ def test_direct_sync_state_keeps_an_ahead_mirror_by_default():
     runner = _SyncRunner(mirror, ahead=True)
     audit = _direct_sync(runner, _dest())
     assert mirror.branches["main"] == MSHA
-    assert all("+refs/heads/main:refs/heads/main" not in a and "+refs/heads/*:refs/heads/*" not in a
+    assert all("refs/heads/main:refs/heads/main" not in a and "refs/heads/*:refs/heads/*" not in a
                for a in runner.pushes())
     assert any(l.startswith("mirror-ahead-kept ref=refs/heads/main") for l in audit)
-
-
-def test_direct_sync_state_overwrites_an_ahead_mirror_with_the_option():
-    mirror = _Forge({"main": MSHA})
-    runner = _SyncRunner(mirror, ahead=True)
-    dest = _dest().model_copy(update={"overwrite_ahead": True})
-    _direct_sync(runner, dest)
-    assert mirror.branches["main"] == CSHA

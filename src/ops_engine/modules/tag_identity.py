@@ -9,8 +9,14 @@ source. It does four things, in this order, and refuses by name at each step:
    and leaves a lightweight local ref);
 2. restore the local ref to that object (``git update-ref``), so nothing
    degraded is ever pushed;
-3. push the OBJECT (``<sha>:refs/tags/X``, never the ref name) to the mirror;
+3. read the mirror's tag and push the OBJECT (``<sha>:refs/tags/X``, never
+   the ref name) under a lease on what was read;
 4. read the mirror back and compare object AND peel.
+
+An existing mirror tag is never moved to another commit (SR-001). It is absent
+(the lease expects absence), or it peels to the canonical commit (its object is
+replaced, e.g. a lightweight tag by the annotated one, under a lease on that
+object), or the call refuses. Nothing is pushed with ``--force``.
 
 An annotated canonical tag therefore arrives as the same annotated object on
 the mirror, never as a lightweight tag; a lightweight canonical tag stays
@@ -23,7 +29,8 @@ every name it exports.
 The runner may accept an optional ``env`` keyword: ``await runner(argv, cwd,
 env=extra)``, where ``extra`` is a dict of environment variables to ADD to the
 process environment. It is passed only for a call that carries a credential
-(the canonical ``ls-remote``); every other call is ``runner(argv, cwd)``, so a
+(the canonical ``ls-remote``, and the mirror calls when ``mirror_token`` is
+given); every other call is ``runner(argv, cwd)``, so a
 runner without the keyword keeps working for those. The canonical credential
 travels as ``http.extraHeader`` through ``GIT_CONFIG_COUNT`` /
 ``GIT_CONFIG_KEY_0`` / ``GIT_CONFIG_VALUE_0``: it is in no argv, in no URL and
@@ -81,7 +88,11 @@ class CanonicalTagUnreachableError(MirrorTagIdentityError):
 
 
 class MirrorPushError(MirrorTagIdentityError):
-    """``git push`` of the tag object to the mirror failed."""
+    """The mirror could not be read, or ``git push`` of the tag object failed."""
+
+
+class MirrorTagExistsError(MirrorTagIdentityError):
+    """The mirror tag points at another commit; an existing tag is never moved."""
 
 
 class MirrorTagMissingError(MirrorTagIdentityError):
@@ -257,10 +268,28 @@ async def push_canonical_tag(
             "%s (exit %s)." % (tag_name, obj, code)
         )
 
-    # 3. Push the OBJECT, not the ref name.
+    # 3. Push the OBJECT, not the ref name, and never over another commit.
     mirror_env = credential_env(mirror_remote, mirror_token) if mirror_token else None
+    code, held_obj, held_peel = await _ls_remote(
+        run, mirror_remote, tag_name, repo_dir, mirror_env
+    )
+    if code != 0:
+        raise MirrorPushError(
+            "MirrorPushError: git ls-remote against the mirror %s failed (exit "
+            "%s); tag %s was not pushed." % (mirror_name, code, tag_name)
+        )
+    if held_obj and (held_peel or held_obj) != peel:
+        raise MirrorTagExistsError(
+            "MirrorTagExistsError: tag %s is object %s on the mirror %s and "
+            "object %s on the canonical forge, on different commits; an existing "
+            "tag is never moved. Nothing was pushed."
+            % (tag_name, held_obj, mirror_name, obj)
+        )
+    # The lease value is what was just read ("" = the tag must still be absent).
     push_argv = [
-        "git", "push", "--force", mirror_remote,
+        "git", "push",
+        "--force-with-lease=refs/tags/%s:%s" % (tag_name, held_obj),
+        mirror_remote,
         "%s:refs/tags/%s" % (obj, tag_name),
     ]
     code, _ = await (
@@ -276,7 +305,9 @@ async def push_canonical_tag(
         )
 
     # 4. Read the mirror back: object first, then peel.
-    code, mirror_obj, mirror_peel = await _ls_remote(run, mirror_remote, tag_name, repo_dir)
+    code, mirror_obj, mirror_peel = await _ls_remote(
+        run, mirror_remote, tag_name, repo_dir, mirror_env
+    )
     if code != 0 or not mirror_obj:
         raise MirrorTagMissingError(
             "MirrorTagMissingError: tag %s has no ref on the mirror %s after the "

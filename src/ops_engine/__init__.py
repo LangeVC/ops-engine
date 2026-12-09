@@ -30,7 +30,11 @@ from .modules.stale_manager import StaleManager
 from .modules.dispatcher import CronDispatcher
 from .modules.release import ReleaseHandler
 from .modules.merge import MergeHandler
-from .modules.mirror import MirrorHandler
+from .modules.mirror import (
+    MirrorHandler,
+    mirror_push_destinations,
+    push_repo_event,
+)
 # The reconcile handler (OE-037). The module is reconcile; no exported name equals it.
 from .modules.reconcile import ReconcileHandler
 from .modules.notification import NotificationHandler
@@ -91,6 +95,8 @@ __all__ = [
     "ReleaseHandler",
     "MergeHandler",
     "MirrorHandler",
+    "mirror_push_destinations",
+    "push_repo_event",
     "NotificationHandler",
     # Migration runner (CORE-007)
     "MigrationRunner",

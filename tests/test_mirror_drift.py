@@ -150,7 +150,7 @@ async def test_stale_mirror_is_synced_within_one_cycle():
     )
     pushes = [c for c in runner.calls if c[1] == "push"]
     assert len(pushes) == 1  # exactly one sync in the cycle
-    assert "+refs/tags/*:refs/tags/*" in pushes[0]
+    assert "refs/tags/*:refs/tags/*" in pushes[0]
     assert rep.behind is False and mirror.branches == primary.branches
     assert mirror.tags == primary.tags
     assert any(line.startswith("mirror-state-push") for line in audit)

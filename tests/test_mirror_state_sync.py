@@ -83,7 +83,7 @@ def test_sync_clones_fresh_then_pushes_all_heads_and_tags_to_each_mirror():
     assert pushes[0][:3] == ["git", "push", "https://github.com/LangeVC/ops-engine.git"]
     assert pushes[1][2] == "https://gitlab.com/langevc/ops-engine.git"
     for argv in pushes:
-        assert argv[3:] == ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
+        assert argv[3:] == ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]
         assert not any(a in ("--prune", "--mirror", "--delete") for a in argv)
         assert not any(a.startswith(":") for a in argv)
     # the pushes run inside the fresh clone, not in some other working copy

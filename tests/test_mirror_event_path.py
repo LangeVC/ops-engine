@@ -27,6 +27,10 @@ class Runner:
         return self.codes.get(argv[-1], 0), ""
 
 
+def _push_calls(runner):
+    return [(argv, cwd) for argv, cwd in runner.calls if argv[1] == "push"]
+
+
 def _event(ref="refs/heads/feature-x", after=SHA):
     return {
         "event_type": "push",
@@ -54,28 +58,29 @@ def _run(event, dests, runner, audit):
 def test_pushes_exactly_the_triggering_ref_to_every_mirror_destination():
     runner, audit = Runner(), []
     _run(_event(), _dests(), runner, audit)
-    assert len(runner.calls) == 2  # two mirror destinations, release skipped
-    for argv, cwd in runner.calls:
+    pushes = _push_calls(runner)
+    assert len(pushes) == 2  # two mirror destinations, release skipped
+    for argv, cwd in pushes:
         assert cwd == "/work/repo"
         assert argv[:2] == ["git", "push"]
-        assert argv[-1] == f"+{SHA}:refs/heads/feature-x"
-    assert runner.calls[0][0][2] == "https://github.com/LangeVC/ops-engine.git"
-    assert runner.calls[1][0][2] == "https://gitlab.com/langevc/ops-engine.git"
+        assert argv[-1] == f"{SHA}:refs/heads/feature-x"
+    assert pushes[0][0][2] == "https://github.com/LangeVC/ops-engine.git"
+    assert pushes[1][0][2] == "https://gitlab.com/langevc/ops-engine.git"
 
 
 def test_never_prunes_or_mirrors_and_pushes_one_refspec():
     runner = Runner()
     _run(_event(), _dests(), runner, [])
-    for argv, _ in runner.calls:
-        assert not any(a in ("--prune", "--mirror", "--all", "--tags") for a in argv)
-        assert [a for a in argv if ":" in a and a.startswith("+")] == [argv[-1]]
+    for argv, _ in _push_calls(runner):
+        assert not any(a in ("--prune", "--mirror", "--all", "--tags", "--force") for a in argv)
+        assert not any(a.startswith("+") for a in argv)
         assert len(argv) == 4
 
 
 def test_tag_ref_is_pushed_as_itself():
     runner = Runner()
     _run(_event(ref="refs/tags/v1.2.3"), _dests(), runner, [])
-    assert runner.calls[0][0][-1] == f"+{SHA}:refs/tags/v1.2.3"
+    assert _push_calls(runner)[0][0][-1] == f"{SHA}:refs/tags/v1.2.3"
 
 
 def test_one_audit_line_per_push():
@@ -91,11 +96,11 @@ def test_one_audit_line_per_push():
 
 def test_failed_push_is_audited_and_does_not_stop_the_other_destination():
     runner = Runner(
-        codes={f"+{SHA}:refs/heads/feature-x": 1}
+        codes={f"{SHA}:refs/heads/feature-x": 1}
     )
     audit = []
     _run(_event(), _dests(), runner, audit)
-    assert len(runner.calls) == 2
+    assert len(_push_calls(runner)) == 2
     assert all("exit=1" in line for line in audit)
 
 
