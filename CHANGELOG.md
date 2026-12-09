@@ -16,6 +16,12 @@ The event push and the full state sync forced their refspecs, so a commit made d
 - A repository declared more than once (the same remote host and path, whatever the forge is called and however it is spelled; any role) is judged by its strictest declaration: undeclared beats `public`, which beats `private`. A `private` duplicate no longer pushes past the public gate in the push rule, `push_event` or `sync_state`. A `release` or `replica` entry without `visibility` therefore stops the push to a `private` mirror entry of the same repository.
 - A push event reads the destination before it pushes; a destination that cannot be read is refused with `reason=destination-unreadable`.
 
+The repository's own mirror and release workflows follow the same rule and no longer force-push to GitHub.
+
+- `mirror.yml` replaces a GitHub branch only when its tip is an ancestor of the pushed commit, or is the previous tip of the pushed branch (under a lease). A GitHub tag on the same commit is replaced under a lease, so an annotated tag replaces its lightweight copy; a tag on another commit is never moved.
+- A tag push takes the tag object from the source and refuses when the fetch fails or when its commit is not the commit that triggered the run. A refused ref fails the run with one `mirror-refused` line naming ref, destination and both SHAs.
+- The release workflow's tag push follows the tag rule: it pushes the canonical tag object under a lease, and exits non-zero when the mirror holds the tag on another commit.
+
 ## 3.8.2
 
 A tag push has two publishers: the engine creates the release object, and the repository's release workflow builds the declared files and attaches them afterwards. The engine read the release back at once, found none of them and logged `partial publication ... missing` and `release-partial ... published=[]` for a release that was complete seconds later.

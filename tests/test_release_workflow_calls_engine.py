@@ -27,6 +27,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 
+import pytest
 import yaml
 
 from ops_engine.config_loader import OpsEngineConfig
@@ -318,15 +319,15 @@ def _run_verify(tag, canonical_sha, remote_path):
 
 
 def test_rel020_publishes_from_peeled_canonical_tag_object_never_the_api():
-    """The tag the mirror receives is pushed from ``refs/tags/<tag>`` by real git
-    (``git push --force <remote> refs/tags/<tag>:refs/tags/<tag>``, the exact
-    verbatim mirror mirror.yml performs), and that push runs BEFORE the engine's
+    """The tag the mirror receives is the canonical tag object, pushed by real git
+    without force (``git push <remote> <object>:refs/tags/<tag>``, what
+    mirror.yml pushes too), and that push runs BEFORE the engine's
     ``publish_release`` (whose github create_release would otherwise invent the
     tag at the mirror's default-branch head). This is the mechanism, asserted on
     the rendered run block, not on a comment that claims it."""
     block = _publish_block()
-    assert "refs/tags/{tag_name}:refs/tags/{tag_name}" in block
-    assert '"git", "push", "--force", remote' in block
+    assert '"git", "push", remote, "%s:%s" % (source, ref)' in block
+    assert '"--force"' not in block
     # The push is invoked before the publish in main(); the verify after.
     publish_idx = block.index("publish_release(")
     assert block.index("_push_mirror_tag(_mirror_remote") < publish_idx
@@ -367,6 +368,58 @@ def test_rel020_mirror_tag_verify_refuses_by_name_when_targets_differ():
     assert "MirrorTagDriftError" in r.stderr
     assert commit_a in r.stderr
     assert commit_b in r.stderr
+
+
+def _run_push(tmp: Path, mirror_tag: str):
+    """Run the extracted ``_push_mirror_tag`` from a checkout whose annotated tag
+    was degraded to a lightweight ref, against a local bare mirror that holds
+    ``mirror_tag``: nothing ("absent"), another object or the canonical one."""
+    canonical = tmp / "canonical"
+    _git_init_repo(canonical)
+    older = _commit(canonical, "older content")
+    release = _commit(canonical, "release content")
+    _git(canonical, "tag", "-a", "-m", "release", "vtest", release)
+    tag_object = _git(canonical, "rev-parse", "refs/tags/vtest").strip()
+    mirror = _bare_repo(tmp / "mirror.git")
+    if mirror_tag == "other":
+        _git(canonical, "push", str(mirror), f"{older}:refs/tags/vtest")
+    elif mirror_tag == "canonical":
+        _git(canonical, "push", str(mirror), "refs/tags/vtest")
+    work = tmp / "work"
+    subprocess.run(["git", "clone", "-q", str(canonical), str(work)], check=True)
+    _git(work, "update-ref", "refs/tags/vtest", release)
+    driver = (
+        "import base64, os, subprocess, sys\n"
+        + _extract_toplevel_def("_mirror_credential_env")
+        + _extract_toplevel_def("_push_mirror_tag")
+        + f"tag_name = 'vtest'\n_push_mirror_tag({str(mirror)!r})\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", driver],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GH_MIRROR_TOKEN": "test-dummy-token"},
+    )
+    held = _git(mirror, "rev-parse", "refs/tags/vtest").strip()
+    return result, held, older, tag_object
+
+
+@pytest.mark.parametrize("mirror_tag", ["absent", "canonical"])
+def test_mirror_tag_push_sends_the_canonical_tag_object(tmp_path, mirror_tag):
+    result, held, _older, tag_object = _run_push(tmp_path, mirror_tag)
+    assert result.returncode == 0, result.stderr
+    assert held == tag_object
+
+
+def test_mirror_tag_push_never_moves_an_existing_tag(tmp_path):
+    result, held, older, tag_object = _run_push(tmp_path, "other")
+    assert result.returncode != 0
+    assert held == older
+    refusals = [l for l in result.stderr.splitlines() if "mirror-refused" in l]
+    assert len(refusals) == 1
+    for part in ("ref=refs/tags/vtest", older, tag_object, "reason=tag-exists"):
+        assert part in refusals[0]
 
 
 def test_rel020_run_block_is_sound_as_the_runner_renders_it():

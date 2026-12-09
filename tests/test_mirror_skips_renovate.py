@@ -72,6 +72,8 @@ def world(tmp_path: Path):
     (work / ".ops.yaml").write_text(
         (REPO_ROOT / ".ops.yaml").read_text(encoding="utf-8"), encoding="utf-8"
     )
+    # The checkout's origin: a tag push takes the tag object from it.
+    _git("remote", "add", "origin", str(work), cwd=work)
     # The workflow resolves the GitHub destination from .ops.yaml and pushes to
     # https://github.com/LangeVC/ops-engine.git; send that to the bare repo.
     _git(

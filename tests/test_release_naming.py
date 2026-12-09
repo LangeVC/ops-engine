@@ -349,9 +349,10 @@ class TestMirrorCreatesGitHubRelease:
         assert "uploads." not in FORGEJO_RELEASE_CONTENT
 
     def test_mirror_is_git_push_only(self):
-        """Criterion 3 (REL-010): mirror.yml keeps exactly its force-push and
+        """Criterion 3 (REL-010): mirror.yml keeps exactly its guarded git push and
         loses the release logic entirely — no release API, no build, no SBOM."""
-        assert "git push --force" in MIRROR_CONTENT
+        assert 'mirror_push . "$remote"' in MIRROR_CONTENT
+        assert "git push --force " not in MIRROR_CONTENT
         assert "python3 -m build" not in MIRROR_CONTENT
         assert "pip install" not in MIRROR_CONTENT
         assert "sbom.cdx.json" not in MIRROR_CONTENT

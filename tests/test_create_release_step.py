@@ -250,7 +250,7 @@ def run_step(tmp_path: Path, forgejo: Forge, github: Forge,
     _executable(
         bin_dir / "git",
         'case "${1:-}" in\n'
-        "  push) exit 0 ;;\n"
+        "  fetch|push) exit 0 ;;\n"
         f'  ls-remote) printf \'{TAG_COMMIT}\\trefs/tags/{TAG}^{{}}\\n\'; exit 0 ;;\n'
         f"  rev-parse) echo {TAG_COMMIT}; exit 0 ;;\n"
         '  *) echo "git double: unexpected: $*" >&2; exit 97 ;;\n'
