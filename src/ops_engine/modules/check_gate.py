@@ -35,7 +35,7 @@ Rules of the gate:
   subject or direction is skipped. At the same instant the worse state wins. A
   newer ``pending`` rerun reads as ``missing``;
 * an unreadable description is: no marker, a token without ``=``, a repeated key,
-  a bad ``nrules``, or more ``rules`` listed than ``nrules`` states (fewer is a
+  a bad or over-long ``nrules``, a repeated rule, or more ``rules`` listed than ``nrules`` states (fewer is a
   truncated list: readable, never waived);
 * ``enforce`` blocks on missing, failed, errored, foreign-identity and
   unreadable verdicts; ``observe`` never blocks and reports ``would_block``;
@@ -67,6 +67,7 @@ __all__ = [
 
 SCHEMA_VERSION = 1
 _MARKER = "ops-check/"
+_MAX_COUNT_DIGITS = 6  # int() of longer digit runs can raise; no verdict has this many rules
 _SUBJECT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64}|sha256:[0-9a-f]{64})")
 _STATE_RESULT = {"success": "pass", "failure": "fail", "error": "error"}
 _DIRECTIONS = ("inbound", "outbound")
@@ -147,7 +148,10 @@ def parse_verdict_description(description: Any) -> Optional[dict[str, Any]]:
     if not parts or not parts[0].startswith(_MARKER):
         return None
     try:
-        version = int(parts[0][len(_MARKER):])
+        version_text = parts[0][len(_MARKER):]
+        if len(version_text) > _MAX_COUNT_DIGITS:
+            return None
+        version = int(version_text)
     except ValueError:
         return None
     pairs: dict[str, str] = {}
@@ -162,12 +166,15 @@ def parse_verdict_description(description: Any) -> Optional[dict[str, Any]]:
         "direction": pairs.get("direction"),
     }
     if "nrules" in pairs:
-        if not pairs["nrules"].isascii() or not pairs["nrules"].isdigit():
+        n = pairs["nrules"]
+        if not n.isascii() or not n.isdigit() or len(n) > _MAX_COUNT_DIGITS:
             return None
         out["nrules"] = int(pairs["nrules"])
     if "rules" in pairs:
         rules = tuple(pairs["rules"].split(","))
-        if not all(rules):
+        # An empty or repeated entry is what a truncated list looks like once it
+        # cuts through a rule id (a,ab -> a,a): never waivable.
+        if not all(rules) or len(set(rules)) != len(rules):
             return None
         out["rules"] = rules
         if "nrules" in out and out["nrules"] < len(rules):

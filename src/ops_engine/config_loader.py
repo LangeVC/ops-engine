@@ -1184,6 +1184,17 @@ class GithubIdentity(BaseModel):
 
 
 class OrgConfig(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _checks_are_repository_level(cls, data: Any) -> Any:
+        """SR-011: ``checks`` has no org default; refuse it rather than drop it."""
+        if isinstance(data, dict) and "checks" in data:
+            raise ValueError(
+                "'checks' is a repository-level section; an org-level 'checks' "
+                "block would be ignored, so it is refused"
+            )
+        return data
+
     # Forge identity attributes, stored under the canonical ``lower_name`` key.
     # These are data (attributes), never the key used to look a config up.
     forgejo: Optional[ForgejoIdentity] = None
