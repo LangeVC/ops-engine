@@ -883,6 +883,46 @@ class ChecksConfig(BaseModel):
 
 _SOURCE_KINDS = ("branches", "pull_requests")
 _HEX40 = frozenset("0123456789abcdef")
+# Forges a source may live on: those with a default host. forgejo has none and a
+# source carries no ``host`` key, so it is refused (it is also the canonical forge).
+_SOURCE_FORGES = tuple(DEFAULT_FORGE_HOSTS)
+_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+\Z")
+_BRANCH_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?\[\\]")
+
+
+def source_endpoint_key(forge: str, repo: str) -> tuple[str, str, str]:
+    """(forge, host, owner/name) lower-cased: the key shared with destinations."""
+    f = forge.strip().lower()
+    return (f, DEFAULT_FORGE_HOSTS.get(f, ""), repo.strip().lower())
+
+
+def _check_branch_pattern(name: str) -> str:
+    """One branch pattern: git check-ref-format rules plus a restricted glob.
+
+    The single glob dialect is ``*``: it matches any run of characters within one
+    path segment and never crosses ``/``. ``**``, a bare ``*`` and ``?``/``[``
+    are refused.
+    """
+    n = name
+    if not n or n != n.strip():
+        raise ValueError("branch entries must be non-empty names without padding")
+    if n.startswith(("-", "/", "refs/")) or n.endswith(("/", ".", ".lock")):
+        raise ValueError(f"branch {name!r} is not a plain branch name")
+    if _BRANCH_FORBIDDEN.search(n) or ".." in n or "//" in n or "@{" in n or n == "@":
+        raise ValueError(f"branch {name!r} violates git ref-name rules")
+    if any(seg.startswith(".") or seg.endswith(".lock") for seg in n.split("/")):
+        raise ValueError(f"branch {name!r} violates git ref-name rules")
+    if "**" in n:
+        raise ValueError(f"branch {name!r}: '**' is not supported; '*' stays in one segment")
+    if n == "*":
+        raise ValueError("a bare '*' branch pattern is refused; name the branches")
+    return n
+
+
+def branch_matches(pattern: str, branch: str) -> bool:
+    """Match ``branch`` against a source pattern; ``*`` never crosses ``/``."""
+    rx = "".join("[^/]*" if c == "*" else re.escape(c) for c in pattern)
+    return re.fullmatch(rx, branch) is not None
 
 
 class SourceDeclaration(BaseModel):
@@ -900,14 +940,29 @@ class SourceDeclaration(BaseModel):
     repo: str
     accepts: list[str]
     branches: list[str] = Field(default_factory=list)
-    host: str = ""
 
-    @field_validator("forge", "repo")
+    @field_validator("forge")
     @classmethod
-    def _non_empty(cls, value: str) -> str:
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("must be a non-empty string")
-        return value.strip()
+    def _closed_forge(cls, value: str) -> str:
+        v = value.strip().lower() if isinstance(value, str) else ""
+        if v not in _SOURCE_FORGES:
+            raise ValueError(
+                f"forge {value!r} is not a source forge; use one of "
+                f"{list(_SOURCE_FORGES)} (forgejo has no default host and is canonical)"
+            )
+        return v
+
+    @field_validator("repo")
+    @classmethod
+    def _owner_name(cls, value: str) -> str:
+        parts = value.split("/") if isinstance(value, str) else []
+        if (
+            len(parts) != 2
+            or any(not _REPO_PART.match(x) or x in (".", "..") for x in parts)
+            or ".." in value
+        ):
+            raise ValueError(f"repo {value!r} must be exactly owner/name")
+        return value
 
     @field_validator("accepts")
     @classmethod
@@ -924,27 +979,34 @@ class SourceDeclaration(BaseModel):
     @field_validator("branches")
     @classmethod
     def _branch_names(cls, value: list[str]) -> list[str]:
-        if any(not isinstance(b, str) or not b.strip() for b in value):
-            raise ValueError("branches entries must be non-empty names")
-        return [b.strip() for b in value]
+        out = [_check_branch_pattern(b) if isinstance(b, str) else _check_branch_pattern("") for b in value]
+        if len(set(out)) != len(out):
+            raise ValueError("branches must not repeat an entry")
+        return out
 
     @model_validator(mode="after")
-    def _branches_need_a_list(self) -> "SourceDeclaration":
+    def _branches_match_accepts(self) -> "SourceDeclaration":
         if "branches" in self.accepts and not self.branches:
             raise ValueError("accepts 'branches' needs a non-empty branches list")
+        if "branches" not in self.accepts and self.branches:
+            raise ValueError("branches is set but accepts does not include 'branches'")
         return self
 
     @property
-    def endpoint(self) -> tuple[str, str]:
-        return (self.forge.lower(), self.repo.lower())
+    def endpoint(self) -> tuple[str, str, str]:
+        return source_endpoint_key(self.forge, self.repo)
 
 
 def import_is_noop(sha: Any, known_shas: Any) -> bool:
-    """SR-020: an already known (or unusable) SHA is never imported again.
+    """SR-020: an already known SHA is never imported again.
 
-    An endpoint that is both source and destination sees its own pushes come
-    back; recognising the SHA stops the cycle. Comparison is case-insensitive.
+    Fails closed: anything that is not a 40-hex string is a no-op too, so an
+    unusable value is never imported. Comparison is case-insensitive.
+    ``known_shas=None`` is a caller error (it cannot tell "nothing known" from
+    "lookup failed") and raises ``TypeError``; pass an empty set for none.
     """
+    if known_shas is None:
+        raise TypeError("known_shas must be a collection of SHAs (empty set for none)")
     if not isinstance(sha, str):
         return True
     candidate = sha.strip().lower()
@@ -972,6 +1034,15 @@ class RepoConfig(BaseModel):
     checks: Optional[ChecksConfig] = None  # SR-011
     # SR-020: additive; absent means nothing is ever imported.
     sources: list[SourceDeclaration] = Field(default_factory=list)
+
+    @field_validator("sources")
+    @classmethod
+    def _sources_are_unique(cls, value: list[SourceDeclaration]) -> list[SourceDeclaration]:
+        keys = [v.endpoint for v in value]
+        if len(set(keys)) != len(keys):
+            raise ValueError("sources must not declare the same endpoint twice")
+        return value
+
     mirror: Optional[MirrorConfig] = None
     notifications: Optional[NotificationConfig] = None
     # v3.2 (DST-001): the canonical destination list. The forge is a value here,
@@ -1160,14 +1231,17 @@ class RepoConfig(BaseModel):
         """Declared sources that accept ``kind`` (``branches``/``pull_requests``)."""
         return [s for s in self.sources if kind in s.accepts]
 
-    def looped_endpoints(self) -> list[tuple[str, str]]:
+    def looped_endpoints(self) -> list[tuple[str, str, str]]:
         """Endpoints declared as both source and destination (SR-020).
 
         Callers pair this with :func:`import_is_noop` so such an endpoint
         cannot re-import its own pushes.
         """
-        dest = {(d.forge.lower(), d.repo.lower()) for d in self.resolve_destinations()}
-        out: list[tuple[str, str]] = []
+        dest = {
+            (d.forge.strip().lower(), (d.host or DEFAULT_FORGE_HOSTS.get(d.forge.strip().lower(), "")).lower(), d.repo.strip().lower())
+            for d in self.resolve_destinations()
+        }
+        out: list[tuple[str, str, str]] = []
         for s in self.sources:
             if s.endpoint in dest and s.endpoint not in out:
                 out.append(s.endpoint)

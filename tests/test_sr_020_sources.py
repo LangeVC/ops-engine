@@ -14,6 +14,7 @@ from ops_engine.config_loader import (
     OpsYamlError,
     RepoConfig,
     SourceDeclaration,
+    branch_matches,
     import_is_noop,
     load_config_file,
     load_ops_yaml,
@@ -161,4 +162,84 @@ def test_an_endpoint_that_is_source_and_destination_is_reported() -> None:
             "sources": [declared(), declared(repo="other/ops-engine")],
         }
     ).get_repo_config("acme", "widget")
-    assert cfg.looped_endpoints() == [("github", "contributor/ops-engine")]
+    assert cfg.looped_endpoints() == [("github", "github.com", "contributor/ops-engine")]
+
+
+# --- review round: one test per refusal -------------------------------------
+
+
+def refused(**over) -> None:
+    with pytest.raises((ValidationError, ValueError, TypeError)):
+        org_with({"sources": [declared(**over)]})
+
+
+def test_host_key_is_refused() -> None:
+    refused(host="evil.example")
+
+
+@pytest.mark.parametrize("forge", ["forgejo", "local", "svn", "GitHub2"])
+def test_forge_is_a_closed_set(forge: str) -> None:
+    refused(forge=forge)
+
+
+def test_forge_is_stored_lower_case() -> None:
+    cfg = org_with({"sources": [declared(forge="GitHub")]}).get_repo_config("acme", "widget")
+    assert cfg.sources[0].forge == "github"
+
+
+@pytest.mark.parametrize(
+    "repo",
+    ["name", "a/b/c", "https://github.com/a/b", "a/../b", "../b", "a/..", "a/ b",
+     "a/b\n", "/a/b", "a/b/", "a//b", "a/b?x=1", "a/."],
+)
+def test_repo_is_strictly_owner_name(repo: str) -> None:
+    refused(repo=repo)
+
+
+@pytest.mark.parametrize(
+    "branch",
+    ["refs/heads/main", "-main", "a..b", "a b", "a\tb", "a~1", "a^", "a:b", "a?b",
+     "a[b", "a\\b", "/main", "main/", "main.", "main.lock", "a//b", "a@{b",
+     "@", ".hidden", "a/.hidden", "*", "**", "a/**", "\x7f"],
+)
+def test_branch_names_follow_ref_rules(branch: str) -> None:
+    refused(branches=[branch])
+
+
+def test_duplicate_branches_are_refused() -> None:
+    refused(branches=["main", "main"])
+
+
+def test_branches_without_accepting_branches_are_refused() -> None:
+    refused(accepts=["pull_requests"], branches=["main"])
+
+
+def test_duplicate_endpoints_are_refused_case_insensitively() -> None:
+    with pytest.raises((ValidationError, ValueError, TypeError)):
+        org_with({"sources": [declared(), declared(repo="Contributor/OPS-engine")]})
+
+
+def test_a_source_on_the_canonical_forge_is_refused() -> None:
+    # canonical is forgejo; a source equal to the repository's own canonical
+    # endpoint is refused through the forge rule
+    refused(forge="forgejo", repo="acme/widget")
+
+
+def test_glob_dialect_star_does_not_cross_slash() -> None:
+    assert branch_matches("release/*", "release/1.0")
+    assert not branch_matches("release/*", "release/1/0")
+    assert not branch_matches("release/*", "release")
+    assert branch_matches("main", "main")
+    assert not branch_matches("main", "mainx")
+    assert branch_matches("fix-*-x", "fix-abc-x")
+    assert not branch_matches("a.b", "aXb")
+
+
+def test_none_known_shas_is_a_clear_error() -> None:
+    with pytest.raises(TypeError, match="known_shas"):
+        import_is_noop(SHA, None)
+
+
+def test_non_hex_sha_fails_closed() -> None:
+    assert import_is_noop("a" * 39, set()) is True
+    assert import_is_noop("a" * 64, set()) is True
