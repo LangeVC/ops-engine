@@ -108,6 +108,10 @@ class Runner:
         return self.codes.get(argv[-1], 0), ""
 
 
+def _pushes(runner):
+    return [(argv, cwd) for argv, cwd in runner.calls if argv[1] == "push"]
+
+
 def _event(ref="refs/heads/feature-x", after=SHA):
     return {
         "event_type": "push",
@@ -128,12 +132,12 @@ def test_pushes_a_branch_to_the_private_destination():
     cfg = RepoConfig(destinations=[_private()])
     runner, audit = Runner(), []
     lines = _run(cfg, _event(), runner, audit)
-    assert len(runner.calls) == 1
-    argv, cwd = runner.calls[0]
+    assert len(_pushes(runner)) == 1
+    argv, cwd = _pushes(runner)[0]
     assert cwd == "/work/repo"
     assert argv[:2] == ["git", "push"]
     assert argv[2] == "https://github.com/LangeVC/priv.git"
-    assert argv[-1] == f"+{SHA}:refs/heads/feature-x"
+    assert argv[-1] == f"{SHA}:refs/heads/feature-x"
     assert any("exit=0" in l for l in lines)
     assert audit == lines
 
@@ -142,7 +146,7 @@ def test_pushes_a_tag_as_itself():
     cfg = RepoConfig(destinations=[_private()])
     runner, audit = Runner(), []
     _run(cfg, _event(ref="refs/tags/v1.2.3"), runner, audit)
-    assert runner.calls[0][0][-1] == f"+{SHA}:refs/tags/v1.2.3"
+    assert _pushes(runner)[0][0][-1] == f"{SHA}:refs/tags/v1.2.3"
 
 
 def test_never_pushes_public_release_or_replica_destinations():
@@ -152,8 +156,8 @@ def test_never_pushes_public_release_or_replica_destinations():
     )
     runner, audit = Runner(), []
     _run(cfg, _event(), runner, audit)
-    assert len(runner.calls) == 1
-    assert runner.calls[0][0][2] == "https://github.com/LangeVC/priv.git"
+    assert len(_pushes(runner)) == 1
+    assert {argv[2] for argv, _ in runner.calls} == {"https://github.com/LangeVC/priv.git"}
 
 
 def test_nothing_to_push_makes_no_git_call():

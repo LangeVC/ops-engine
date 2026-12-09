@@ -612,7 +612,7 @@ class MirrorHandler:
         """Push exactly the triggering ref to every mirror destination (OE-022).
 
         On a push event the single ref named by the webhook is pushed with the
-        refspec ``+<sha>:<ref>`` (force, one ref; ``<sha>`` is the payload's
+        refspec ``<sha>:<ref>`` (one ref, no force; ``<sha>`` is the payload's
         ``after``, the very object the visibility gate judged, so what is sent
         is what was checked). Never ``--prune``, never
         ``--mirror``, never ``--all``/``--tags``: nothing but the triggering ref
@@ -620,6 +620,16 @@ class MirrorHandler:
         ``role == "mirror"`` are pushed, to the destination's declared ``host``
         or its forge's default host; one with neither is refused with a
         ``reason=no-host`` audit line.
+
+        Overwrite protection (SR-001). The destination ref is read first. A
+        branch tip is replaced only if it is an ancestor of ``<sha>``, or if it
+        is exactly the previous source tip (the payload's ``before``); the
+        latter push carries ``--force-with-lease=<ref>:<tip>``, so a commit that
+        lands after the read is not overwritten either. An existing tag is never
+        moved. A refused ref is audited once as ``mirror-refused`` with
+        ``sha=<new>``, ``mirror=<destination tip>`` and ``reason=tag-exists`` or
+        ``reason=not-fast-forward``. A destination that cannot be read is
+        refused with ``reason=destination-unreadable``.
 
         One audit line is recorded per push attempt (appended to ``audit`` when
         given, and logged), carrying ref, destination, SHA and git's exit code. A
@@ -669,7 +679,8 @@ class MirrorHandler:
             return lines
 
         run = runner or _run_git
-        refspec = f"+{sha}:{ref}"
+        refspec = f"{sha}:{ref}"
+        before = raw.get("before")
         globs = tuple(candidate_globs) if candidate_globs is not None else ()
         excused = frozenset(visibility_exceptions or ())
         # computed once, only if a public destination exists
@@ -721,12 +732,39 @@ class MirrorHandler:
                 continue
             remote = f"https://{host}/{dest.repo}.git"
             push_env = _push_credential_env(dest, remote, credentials)
-            if runner is not None and not push_env:
-                code, _stderr = await runner(["git", "push", remote, refspec], repo_dir)
-            else:
-                code, _stderr = await _run_git(
-                    ["git", "push", remote, refspec], repo_dir, env=push_env,
+            held = await _remote_refs(
+                run, ["git", "ls-remote", remote, ref], repo_dir, push_env
+            )
+            current = (held or {}).get(ref)
+            lease: list[str] = []
+            reason = "destination-unreadable" if held is None else ""
+            if current and current != sha:
+                if ref.startswith("refs/tags/"):
+                    reason = "tag-exists"
+                else:
+                    # A tip this repository does not hold cannot be an ancestor,
+                    # so every non-zero exit counts as "not an ancestor".
+                    acode, _aout = await run(
+                        ["git", "merge-base", "--is-ancestor", current, sha], repo_dir
+                    )
+                    if acode != 0 and current == before:
+                        lease = [f"--force-with-lease={ref}:{current}"]
+                    elif acode != 0:
+                        reason = "not-fast-forward"
+            if reason:
+                line = MirrorHandler.overwrite_refusal_line(
+                    dest, ref=ref, sha=sha, mirror_sha=current or "-", reason=reason
                 )
+                lines.append(line)
+                if audit is not None:
+                    audit.append(line)
+                logger.warning(line)
+                continue
+            push_argv = ["git", "push", *lease, remote, refspec]
+            if runner is not None and not push_env:
+                code, _stderr = await runner(push_argv, repo_dir)
+            else:
+                code, _stderr = await _run_git(push_argv, repo_dir, env=push_env)
             line = (
                 f"mirror-push ref={ref} dest={dest.forge}:{dest.repo} "
                 f"sha={sha} exit={code}"
@@ -757,8 +795,8 @@ class MirrorHandler:
         repository (``git clone --bare`` into a new, empty directory that is
         removed afterwards). Only if that clone succeeded does it write anything:
         each destination with ``role == "mirror"`` on a forge with a known remote
-        host receives ``git push <remote> +refs/heads/*:refs/heads/*
-        +refs/tags/*:refs/tags/*`` from the fresh clone (force, never
+        host receives ``git push <remote> refs/heads/*:refs/heads/*
+        refs/tags/*:refs/tags/*`` from the fresh clone (no force, never
         ``--prune``/``--mirror``). A failed clone is audited as
         ``mirror-state-aborted`` and nothing is pushed anywhere. This path never
         deletes a ref; see :meth:`sweep_deleted_refs` for the opt-in sweep.
@@ -780,11 +818,16 @@ class MirrorHandler:
         ``visibility_exceptions`` are ``(path, blob)`` pairs excusing exactly
         that content — the same rule as :meth:`push_event` (P36-001).
 
-        Ahead protection (OE-036, D15; always on, for a direct call as well as
-        via :meth:`ReconcileHandler.reconcile_mirror`). A mirror head
-        that strictly contains the canonical tip is kept, audited as
-        ``mirror-ahead-kept``, and not overwritten unless the destination sets
-        ``overwrite_ahead``. An unreadable mirror fails closed with
+        Overwrite protection (SR-001, OE-036; for a direct call as well as via
+        :meth:`ReconcileHandler.reconcile_mirror`). A destination head is only
+        moved forward. A head that strictly contains the canonical tip is kept
+        and audited as ``mirror-ahead-kept``; only that case is overwritten when
+        the destination sets ``overwrite_ahead``, and then under a lease on the
+        tip that was read. A diverged head and an existing tag with another SHA
+        are audited as ``mirror-refused`` (``reason=not-fast-forward`` or
+        ``reason=tag-exists``) with both SHAs. A full sync knows no previous
+        source tip, so a rebased branch is mirrored by its push event only. The
+        remaining refs are still pushed. An unreadable mirror fails closed with
         ``mirror-state-failed``.
         """
         lines: list[str] = []
@@ -823,8 +866,8 @@ class MirrorHandler:
                     continue
                 remote = f"https://{host}/{dest.repo}.git"
                 refspecs = [
-                    "+refs/heads/*:refs/heads/*",
-                    "+refs/tags/*:refs/tags/*",
+                    "refs/heads/*:refs/heads/*",
+                    "refs/tags/*:refs/tags/*",
                 ]
                 if MirrorHandler.effective_visibility(dest) == "public":
                     if not globs:
@@ -850,86 +893,88 @@ class MirrorHandler:
                                 f"paths={','.join(paths)} "
                                 f"offending={_offence_field(offences)}"
                             )
-                        refspecs = [f"+{r}:{r}" for r in gated if r not in refused]
+                        refspecs = [f"{r}:{r}" for r in gated if r not in refused]
                         if not refspecs:
                             continue
-                if not dest.overwrite_ahead:
-                    ahead_env = _push_credential_env(dest, remote, credentials)
-                    ahead = await MirrorHandler._ahead_heads(
-                        run, clone, remote, env=ahead_env or None,
+                probe = await MirrorHandler._probe_overwrites(
+                    run, clone, remote,
+                    env=_push_credential_env(dest, remote, credentials),
+                )
+                if probe is None:
+                    record(
+                        f"mirror-state-failed reason=ahead-probe-failed "
+                        f"dest={dest.forge}:{dest.repo} nothing-written"
                     )
-                    if ahead is None:
-                        record(
-                            f"mirror-state-failed reason=ahead-probe-failed "
-                            f"dest={dest.forge}:{dest.repo} nothing-written"
-                        )
+                    continue
+                canonical, blocked = probe
+                wildcard = refspecs[0] == "refs/heads/*:refs/heads/*"
+                wanted = (
+                    list(canonical) if wildcard
+                    else [r.split(":", 1)[0] for r in refspecs]
+                )
+                leases: list[str] = []
+                kept: set[str] = set()
+                for ref in sorted(set(wanted) & set(blocked)):
+                    reason, msha, csha = blocked[ref]
+                    if reason == "ahead" and dest.overwrite_ahead:
+                        leases.append(f"--force-with-lease={ref}:{msha}")
                         continue
-                    if ahead:
-                        for ref, (msha, csha) in sorted(ahead.items()):
-                            record(
-                                f"mirror-ahead-kept ref={ref} "
-                                f"dest={dest.forge}:{dest.repo} "
-                                f"mirror={msha} canonical={csha}"
+                    kept.add(ref)
+                    if reason == "ahead":
+                        record(
+                            f"mirror-ahead-kept ref={ref} "
+                            f"dest={dest.forge}:{dest.repo} "
+                            f"mirror={msha} canonical={csha}"
+                        )
+                    else:
+                        record(
+                            MirrorHandler.overwrite_refusal_line(
+                                dest, ref=ref, sha=csha, mirror_sha=msha, reason=reason
                             )
-                        if refspecs[0] == "+refs/heads/*:refs/heads/*":
-                            _c, heads_out = await run(
-                                ["git", "for-each-ref", "--format=%(refname)", "refs/heads"],
-                                clone,
-                            )
-                            heads = [h.strip() for h in heads_out.splitlines() if h.strip()]
-                            refspecs = [f"+{h}:{h}" for h in heads if h not in ahead] + [
-                                "+refs/tags/*:refs/tags/*"
-                            ]
-                        else:
-                            refspecs = [
-                                r for r in refspecs
-                                if r[1:].split(":", 1)[0] not in ahead
-                            ]
-                        if not refspecs:
-                            continue
+                        )
+                if kept:
+                    refspecs = [f"{r}:{r}" for r in wanted if r not in kept]
+                    if not refspecs:
+                        continue
                 push_env = _push_credential_env(dest, remote, credentials)
+                push_argv = ["git", "push", *leases, remote, *refspecs]
                 if runner is not None and not push_env:
-                    pcode, _perr = await runner(["git", "push", remote, *refspecs], clone)
+                    pcode, _perr = await runner(push_argv, clone)
                 else:
-                    pcode, _perr = await _run_git(
-                        ["git", "push", remote, *refspecs], clone, env=push_env,
-                    )
+                    pcode, _perr = await _run_git(push_argv, clone, env=push_env)
                 record(f"mirror-state-push dest={dest.forge}:{dest.repo} exit={pcode}")
         return lines
 
     @staticmethod
-    async def _ahead_heads(
+    async def _probe_overwrites(
         run: Callable[[list[str], str], Awaitable[tuple[int, str]]],
         clone: str,
         remote: str,
         env: Optional[dict] = None,
-    ) -> Optional[dict[str, tuple[str, str]]]:
-        """Heads on the mirror that strictly contain the canonical tip (OE-036, D15).
+    ) -> Optional[tuple[dict[str, str], dict[str, tuple[str, str, str]]]]:
+        """Compare the clone's heads and tags with the mirror's (OE-036, SR-001).
 
-        Returns ``{ref: (mirror_sha, canonical_sha)}`` for each head present on
-        both sides whose mirror commit differs from canonical and has the
-        canonical commit as an ancestor. Returns ``None`` when the mirror cannot
-        be read (the caller fails closed).
+        Returns ``(canonical, blocked)``: ``canonical`` is ``{ref: sha}`` of the
+        clone, ``blocked`` is ``{ref: (reason, mirror_sha, canonical_sha)}`` for
+        every ref a push may not simply move: ``"tag-exists"``, ``"ahead"`` (the
+        mirror head strictly contains the canonical tip) or
+        ``"not-fast-forward"``. Returns ``None`` when either side cannot be read
+        (the caller fails closed).
 
-        ``env``, when given, is the credential environment for the remote-facing
-        calls (ls-remote, fetch); it is merged into the subprocess environment
-        so the credential reaches git through ``http.extraHeader`` (P36-002).
+        ``env`` is the credential environment for the remote-facing calls
+        (ls-remote, fetch), so the credential reaches git through
+        ``http.extraHeader`` (P36-002).
         """
-        if env is not None:
-            lcode, lout = await _run_git(
-                ["git", "ls-remote", "--heads", remote], clone, env=env,
-            )
-        else:
-            lcode, lout = await run(["git", "ls-remote", "--heads", remote], clone)
-        if lcode != 0:
+        mirror_refs = await _remote_refs(
+            run, ["git", "ls-remote", "--heads", "--tags", remote], clone, env
+        )
+        if mirror_refs is None:
             return None
-        mirror_heads: dict[str, str] = {}
-        for row in lout.splitlines():
-            parts = row.split()
-            if len(parts) == 2 and _OBJECT_ID.fullmatch(parts[0]):
-                mirror_heads[parts[1]] = parts[0]
         ccode, cout = await run(
-            ["git", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"],
+            [
+                "git", "for-each-ref", "--format=%(refname) %(objectname)",
+                "refs/heads", "refs/tags",
+            ],
             clone,
         )
         if ccode != 0:
@@ -939,37 +984,40 @@ class MirrorHandler:
             parts = row.split()
             if len(parts) == 2:
                 canonical[parts[0]] = parts[1]
-        differing = {
-            r: (m, canonical[r])
-            for r, m in mirror_heads.items()
-            if r in canonical and canonical[r] != m
-        }
-        if not differing:
-            return {}
-        if env is not None:
-            fcode, _fout = await _run_git(
-                ["git", "fetch", "--no-tags", remote,
-                 "+refs/heads/*:refs/mirror-probe/*"],
-                clone, env=env,
-            )
+        blocked: dict[str, tuple[str, str, str]] = {}
+        heads: dict[str, tuple[str, str]] = {}
+        for ref, msha in mirror_refs.items():
+            csha = canonical.get(ref)
+            if csha is None or csha == msha:
+                continue
+            if ref.startswith("refs/tags/"):
+                blocked[ref] = ("tag-exists", msha, csha)
+            else:
+                heads[ref] = (msha, csha)
+        if not heads:
+            return canonical, blocked
+        fetch = ["git", "fetch", "--no-tags", remote, "+refs/heads/*:refs/mirror-probe/*"]
+        if env:
+            fcode, _fout = await _run_git(fetch, clone, env=env)
         else:
-            fcode, _fout = await run(
-                ["git", "fetch", "--no-tags", remote,
-                 "+refs/heads/*:refs/mirror-probe/*"],
-                clone,
-            )
+            fcode, _fout = await run(fetch, clone)
         if fcode != 0:
             return None
-        ahead: dict[str, tuple[str, str]] = {}
-        for ref, (msha, csha) in differing.items():
-            acode, _aout = await run(
+        for ref, (msha, csha) in heads.items():
+            ahead, _out = await run(
                 ["git", "merge-base", "--is-ancestor", csha, msha], clone
             )
-            if acode == 0:
-                ahead[ref] = (msha, csha)
-            elif acode != 1:
+            if ahead == 0:
+                blocked[ref] = ("ahead", msha, csha)
+                continue
+            behind, _out = await run(
+                ["git", "merge-base", "--is-ancestor", msha, csha], clone
+            )
+            if ahead != 1 or behind not in (0, 1):
                 return None
-        return ahead
+            if behind == 1:
+                blocked[ref] = ("not-fast-forward", msha, csha)
+        return canonical, blocked
 
     @staticmethod
     async def sweep_deleted_refs(
@@ -1126,6 +1174,16 @@ class MirrorHandler:
         return (
             f"mirror-refused ref={ref} dest={dest.forge}:{dest.repo} "
             f"sha={sha or '-'} reason=no-candidate-globs nothing-pushed"
+        )
+
+    @staticmethod
+    def overwrite_refusal_line(
+        dest: Destination, *, ref: str, sha: str, mirror_sha: str, reason: str
+    ) -> str:
+        """The audit line for a ref whose destination value may not be replaced (SR-001)."""
+        return (
+            f"mirror-refused ref={ref} dest={dest.forge}:{dest.repo} "
+            f"sha={sha} mirror={mirror_sha} reason={reason} nothing-pushed"
         )
 
     @staticmethod
@@ -1693,6 +1751,27 @@ def _push_credential_env(
     if not token:
         return {}
     return credential_env(remote, token)
+
+
+async def _remote_refs(
+    run: Callable[[list[str], str], Awaitable[tuple[int, str]]],
+    argv: list[str],
+    cwd: str,
+    env: Optional[dict],
+) -> Optional[dict[str, str]]:
+    """``{ref: object id}`` from a ``git ls-remote`` argv, or ``None`` if it failed."""
+    if env:
+        code, out = await _run_git(argv, cwd, env=env)
+    else:
+        code, out = await run(argv, cwd)
+    if code != 0:
+        return None
+    refs: dict[str, str] = {}
+    for row in out.splitlines():
+        parts = row.split()
+        if len(parts) == 2 and _OBJECT_ID.fullmatch(parts[0]) and not parts[1].endswith("^{}"):
+            refs[parts[1]] = parts[0]
+    return refs
 
 
 async def _run_git(

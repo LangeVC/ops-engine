@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-The six layovers each decided for themselves which destination a push mirrors; the rule differed from one bot to the next. The engine now carries the one rule: `mirror_push_destinations(repo_config)` returns exactly the `role: mirror` destinations declared `visibility: private` (empty means nothing to sync, so a layover knows when to sync), and `push_repo_event(repo_config, event, ...)` pushes the triggering ref to exactly those destinations. A repository with no `mirror` block is enabled; `mirror.enabled: false` pushes nothing; a public or undeclared destination is never pushed by this path (public destinations keep their mirror workflow); branch and tag pushes are treated alike. The existing `MirrorHandler.process_event` and `MirrorHandler.push_event` behaviour is unchanged.
+The six layovers each decided for themselves which destination a push mirrors; the rule differed from one bot to the next. The engine now carries the one rule: `mirror_push_destinations(repo_config)` returns exactly the `role: mirror` destinations declared `visibility: private` (empty means nothing to sync, so a layover knows when to sync), and `push_repo_event(repo_config, event, ...)` pushes the triggering ref to exactly those destinations. A repository with no `mirror` block is enabled; `mirror.enabled: false` pushes nothing; a public or undeclared destination is never pushed by this path (public destinations keep their mirror workflow); branch and tag pushes are treated alike. This rule does not change `MirrorHandler.process_event` or `MirrorHandler.push_event`.
+
+The event push and the full state sync forced their refspecs, so a commit made directly on a destination could be overwritten. Neither path forces by default any more.
+
+- A destination branch is replaced only if its tip is an ancestor of the new tip, or, on a push event, if it is exactly the previous source tip (the webhook's `before`). That second case, a rebased source branch, is pushed with `--force-with-lease` on that tip, so a commit that lands in the meantime survives too.
+- An existing tag with another SHA is never moved by either path.
+- A refused ref produces one audit line naming ref, destination and both SHAs: `mirror-refused ... sha=<new> mirror=<destination> reason=not-fast-forward|tag-exists nothing-pushed`. A full sync keeps its `mirror-ahead-kept` line for a head that contains the canonical tip. The other refs of a full sync are still pushed.
+- **Changed behaviour:** a diverged destination branch is no longer overwritten by `sync_state` or `push_event`. A full sync knows no previous source tip, so a rebased branch whose push event was missed stays refused until someone resolves it on the destination. `overwrite_ahead` still overwrites a head that is strictly ahead during a full sync, now under a lease, and nothing else.
+- A push event reads the destination before it pushes; a destination that cannot be read is refused with `reason=destination-unreadable`.
 
 ## 3.8.2
 

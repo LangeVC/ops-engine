@@ -449,7 +449,8 @@ def test_destination_on_an_unknown_forge_is_pushed_to_when_it_declares_a_host():
     runner, audit = _Runner(), []
     _push([_hosted_dest("git.example.org")], runner, audit)
     assert [argv for argv, _ in runner.calls] == [
-        ["git", "push", "https://git.example.org/exampleorg/priv.git", f"+{_SHA}:refs/heads/feature-x"]
+        ["git", "ls-remote", "https://git.example.org/exampleorg/priv.git", "refs/heads/feature-x"],
+        ["git", "push", "https://git.example.org/exampleorg/priv.git", f"{_SHA}:refs/heads/feature-x"],
     ]
 
 
