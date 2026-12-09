@@ -243,3 +243,12 @@ def test_none_known_shas_is_a_clear_error() -> None:
 def test_non_hex_sha_fails_closed() -> None:
     assert import_is_noop("a" * 39, set()) is True
     assert import_is_noop("a" * 64, set()) is True
+
+
+def test_head_is_not_a_branch() -> None:
+    refused(branches=["HEAD"])
+
+
+@pytest.mark.parametrize("repo", ["-x/y", "x/-y", ".x/y", "x/.y", "a/.git", "a/b.git", "a.git/b"])
+def test_repo_parts_refuse_dash_dot_and_dot_git(repo: str) -> None:
+    refused(repo=repo)

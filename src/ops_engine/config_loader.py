@@ -914,6 +914,8 @@ def _check_branch_pattern(name: str) -> str:
         raise ValueError(f"branch {name!r} violates git ref-name rules")
     if "**" in n:
         raise ValueError(f"branch {name!r}: '**' is not supported; '*' stays in one segment")
+    if n == "HEAD":
+        raise ValueError("branch 'HEAD' is refused (git check-ref-format --branch)")
     if n == "*":
         raise ValueError("a bare '*' branch pattern is refused; name the branches")
     return n
@@ -958,7 +960,13 @@ class SourceDeclaration(BaseModel):
         parts = value.split("/") if isinstance(value, str) else []
         if (
             len(parts) != 2
-            or any(not _REPO_PART.match(x) or x in (".", "..") for x in parts)
+            or any(
+                not _REPO_PART.match(x)
+                or x in (".", "..")
+                or x.startswith(("-", "."))
+                or x.lower().endswith(".git")
+                for x in parts
+            )
             or ".." in value
         ):
             raise ValueError(f"repo {value!r} must be exactly owner/name")
