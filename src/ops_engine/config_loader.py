@@ -818,6 +818,13 @@ class CheckGateConfig(BaseModel):
     mode: Literal["observe", "enforce"] = "observe"
     required: list[str] = Field(default_factory=list)
 
+    @field_validator("required")
+    @classmethod
+    def _names_not_blank(cls, value: list[str]) -> list[str]:
+        if any(not name.strip() for name in value):
+            raise ValueError("a required check name must not be blank")
+        return value
+
 
 class CheckWaiver(BaseModel):
     """A time-boxed excuse for one rule of one check on one exact subject."""
@@ -1138,6 +1145,13 @@ class RepoConfig(BaseModel):
         exactly what the most-local declaration said: no field is a union that
         requires reading two files to know its value.
         """
+        if "checks" in layer3.model_fields_set:
+            # SR-011: .ops.yaml belongs to the repository under check; it must
+            # not replace, clear or loosen its own gate. Layer 2 only.
+            raise OpsYamlError(
+                _OPS_YAML_FILENAME,
+                detail="'checks' is set by the org config only, not by .ops.yaml",
+            )
         overrides = {field: getattr(layer3, field) for field in layer3.model_fields_set}
         merged = self.model_copy(update=overrides, deep=True)
         # model_copy does not revalidate: a Layer 3 that sets the globs empty over
@@ -1200,6 +1214,7 @@ _DECLARED_SECTIONS: dict[str, type[BaseModel]] = {
     "auto_merge": MergeConfig,
     "mirror": MirrorConfig,
     "notifications": NotificationConfig,
+    "checks": ChecksConfig,  # SR-011
 }
 
 
@@ -1362,6 +1377,10 @@ def load_ops_yaml(repo_dir: Path | str) -> Optional[RepoConfig]:
     if not isinstance(raw, dict):
         raise OpsYamlError(
             path, detail=f"expected a mapping, got {type(raw).__name__}"
+        )
+    if "checks" in raw:
+        raise OpsYamlError(
+            path, detail="'checks' is set by the org config only, not by .ops.yaml"
         )
     try:
         return RepoConfig.model_validate(

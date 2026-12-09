@@ -12,7 +12,8 @@ Verdict, schema version 1, carried by one commit status:
     state        success | failure | error               -> ``result``
                  (pending is not a verdict yet)           pass | fail | error
     description  ``ops-check/1 subject=<id> direction=<inbound|outbound>``
-                 optionally ``rules=<a,b>`` (the failing rules, for waivers)
+                 optionally ``rules=<a,b> nrules=<count>`` (the failing rules
+                 and how many failed, for waivers)
     target_url   the findings link
     creator      the identity that posted it
 
@@ -27,12 +28,20 @@ Rules of the gate:
   also posted one, which then decides alone;
 * a verdict for another subject or another direction never counts, it is as
   if absent (this holds for foreign statuses too);
-* the newest verdict of the designated identity decides, so a later ``pending``
-  rerun reads as ``missing``;
+* the newest status of the designated identity for a check decides, readable or
+  not: a newer status the gate cannot read (unknown version, plain text,
+  truncated, bad state, timestamp without a zone) makes the outcome
+  ``unreadable`` and an older pass never decides. A readable verdict for another
+  subject or direction is skipped. At the same instant the worse state wins. A
+  newer ``pending`` rerun reads as ``missing``;
+* an unreadable description is: no marker, a token without ``=``, a repeated key,
+  a bad ``nrules``, or more ``rules`` listed than ``nrules`` states (fewer is a
+  truncated list: readable, never waived);
 * ``enforce`` blocks on missing, failed, errored, foreign-identity and
   unreadable verdicts; ``observe`` never blocks and reports ``would_block``;
 * a waiver names check, rule, subject, reason and expiry. It excuses only a
-  ``fail`` verdict whose failing rules are ALL waived; it never excuses error,
+  ``fail`` verdict that states ``nrules`` equal to the listed ``rules`` and whose
+  rules are ALL waived (a truncated list is never waived); it never excuses error,
   missing, foreign or unreadable, and it lapses at its expiry instant;
 * no configuration (or no section for the direction) behaves as before: allowed.
 
@@ -105,24 +114,32 @@ class GateDecision:
         return any(not o.satisfied for o in self.outcomes)
 
 
+_MAX_STAMP = datetime.max.replace(tzinfo=timezone.utc)
+_MIN_STAMP = datetime.min.replace(tzinfo=timezone.utc)
+# Tie-break at the same instant: the worse state decides.
+_SEVERITY = {"pass": 1, None: 2, "fail": 3, "error": 4, "unreadable": 5}
+
+
 @dataclass(frozen=True)
 class _Verdict:
-    result: Optional[str]  # pass | fail | error | None (pending / unknown state)
-    version: Optional[int]
+    readable: bool
+    result: Optional[str]  # pass | fail | error | None (pending)
     subject: Optional[str]
     direction: Optional[str]
     rules: Optional[tuple[str, ...]]
+    nrules: Optional[int]
     url: Optional[str]
     login: Optional[str]
-    created: Optional[datetime]
-    order: int
+    stamp: datetime  # sort key; an unusable timestamp sorts as newest
 
 
 def parse_verdict_description(description: Any) -> Optional[dict[str, Any]]:
     """``ops-check/<version> k=v ...`` into a dict, or None when unreadable.
 
-    The result holds ``version`` (int), ``subject``, ``direction`` and, when
-    present, ``rules`` (tuple). Unknown keys are ignored.
+    Unreadable: no marker, a token after the marker without ``=``, a repeated
+    key, a non-numeric ``nrules``, or more ``rules`` than ``nrules`` states. The result holds ``version`` (int), ``subject``, ``direction``
+    and, when present, ``rules`` (tuple) and ``nrules`` (int). Unknown keys are
+    ignored.
     """
     if not isinstance(description, str):
         return None
@@ -136,50 +153,67 @@ def parse_verdict_description(description: Any) -> Optional[dict[str, Any]]:
     pairs: dict[str, str] = {}
     for token in parts[1:]:
         key, sep, value = token.partition("=")
-        if sep and key and key not in pairs:
-            pairs[key] = value
+        if not sep or not key or key in pairs:
+            return None
+        pairs[key] = value
     out: dict[str, Any] = {
         "version": version,
         "subject": pairs.get("subject"),
         "direction": pairs.get("direction"),
     }
-    if pairs.get("rules"):
-        out["rules"] = tuple(r for r in pairs["rules"].split(",") if r)
+    if "nrules" in pairs:
+        if not pairs["nrules"].isascii() or not pairs["nrules"].isdigit():
+            return None
+        out["nrules"] = int(pairs["nrules"])
+    if "rules" in pairs:
+        rules = tuple(pairs["rules"].split(","))
+        if not all(rules):
+            return None
+        out["rules"] = rules
+        if "nrules" in out and out["nrules"] < len(rules):
+            return None
     return out
 
 
-def _read_status(raw: Mapping[str, Any], order: int) -> tuple[str, _Verdict]:
+def _read_status(raw: Mapping[str, Any]) -> tuple[str, _Verdict]:
     state = raw.get("state", raw.get("status"))
-    result = _STATE_RESULT.get(state) if isinstance(state, str) else None
-    parsed = parse_verdict_description(raw.get("description")) or {}
+    known = state in _STATE_RESULT or state == "pending"
+    parsed = parse_verdict_description(raw.get("description"))
+    stamp: Optional[datetime] = _MIN_STAMP
+    for key in ("created_at", "updated_at"):
+        if key in raw and raw[key] is not None:
+            try:
+                stamp = parse_timestamp(raw[key])
+            except (ValueError, AttributeError, TypeError):
+                stamp = None
+            break
+    readable = (
+        known
+        and parsed is not None
+        and parsed["version"] == SCHEMA_VERSION
+        and parsed["subject"] is not None
+        and parsed["direction"] is not None
+        and stamp is not None
+    )
     creator = raw.get("creator")
     login = creator.get("login") if isinstance(creator, Mapping) else None
-    created: Optional[datetime] = None
-    for key in ("created_at", "updated_at"):
-        value = raw.get(key)
-        if isinstance(value, str):
-            try:
-                created = parse_timestamp(value)
-                break
-            except ValueError:
-                pass
     url = raw.get("target_url")
+    parsed = parsed or {}
     return str(raw.get("context") or ""), _Verdict(
-        result=result,
-        version=parsed.get("version"),
+        readable=readable,
+        result=_STATE_RESULT.get(state) if isinstance(state, str) else None,
         subject=parsed.get("subject"),
         direction=parsed.get("direction"),
         rules=parsed.get("rules"),
+        nrules=parsed.get("nrules"),
         url=url if isinstance(url, str) and url else None,
         login=login if isinstance(login, str) else None,
-        created=created,
-        order=order,
+        stamp=stamp if stamp is not None else _MAX_STAMP,
     )
 
 
-def _newest(verdicts: list[_Verdict]) -> _Verdict:
-    floor = datetime.min.replace(tzinfo=timezone.utc)
-    return max(verdicts, key=lambda v: (v.created or floor, -v.order))
+def _rank(v: _Verdict) -> tuple[datetime, int]:
+    return v.stamp, _SEVERITY["unreadable" if not v.readable else v.result]
 
 
 def _waivers_for(checks: Any, check: str, subject: str) -> list[Any]:
@@ -191,37 +225,31 @@ def _waivers_for(checks: Any, check: str, subject: str) -> list[Any]:
 
 
 def _about(v: _Verdict, subject: str, direction: str) -> bool:
-    return v.subject == subject and v.direction == direction
+    return v.readable and v.subject == subject and v.direction == direction
 
 
 def _judge(checks: Any, check: str, subject: str, direction: str,
            mine: list[_Verdict], foreign: list[_Verdict], now: datetime) -> CheckOutcome:
-    if not mine:
+    # The newest status of the designated identity decides. A readable verdict
+    # for another subject or direction never counts and is skipped; one the gate
+    # cannot read is never skipped, because it may be the newest word.
+    candidates = [v for v in mine if not v.readable or _about(v, subject, direction)]
+    if not candidates:
         if any(_about(f, subject, direction) for f in foreign):
             return CheckOutcome(check, False, "foreign_identity")
         return CheckOutcome(check, False, "missing")
-    # A verdict for another subject or direction never counts. A verdict that
-    # cannot be read (no version, unknown version, no subject) is kept apart so
-    # it is not mistaken for absence.
-    counted: list[_Verdict] = []
-    unreadable = False
-    for v in mine:
-        if v.version != SCHEMA_VERSION or v.subject is None or v.direction is None:
-            unreadable = True
-            continue
-        if _about(v, subject, direction):
-            counted.append(v)
-    if not counted:
-        return CheckOutcome(check, False, "unreadable" if unreadable else "missing")
-    v = _newest(counted)
+    v = max(candidates, key=_rank)
+    if not v.readable:
+        return CheckOutcome(check, False, "unreadable")
     if v.result is None:
         return CheckOutcome(check, False, "missing", v.url)
     if v.result == "pass":
         return CheckOutcome(check, True, "pass", v.url)
     if v.result == "error":
         return CheckOutcome(check, False, "errored", v.url)
-    # fail: a waiver can excuse it only rule by rule, and only while alive.
-    if not v.rules:
+    # fail: a waiver excuses it only rule by rule, only while alive, and only
+    # when the verdict states how many rules failed and all of them are listed.
+    if not v.rules or v.nrules != len(v.rules):
         return CheckOutcome(check, False, "failed", v.url)
     live: set[str] = set()
     expired: set[str] = set()
@@ -269,8 +297,8 @@ def evaluate_gate(
 
     identity = checks.identity
     by_check: dict[str, tuple[list[_Verdict], list[_Verdict]]] = {}
-    for order, raw in enumerate(statuses):
-        context, verdict = _read_status(raw, order)
+    for raw in statuses:
+        context, verdict = _read_status(raw)
         mine, foreign = by_check.setdefault(context, ([], []))
         (mine if verdict.login == identity else foreign).append(verdict)
 
