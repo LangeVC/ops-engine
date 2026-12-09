@@ -64,6 +64,7 @@ def _profile(tmp_path: Path, name: str, script: str = "#!/bin/sh\n") -> Profile:
         executable=executable,
         executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
         config=config,
+        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
         data_dir=trusted / "db",
     )
 
@@ -205,9 +206,7 @@ def test_profile_must_not_come_from_the_subject(tmp_path, tool, field):
     root = _tree(tmp_path, {"app.py": "", "inside": "#!/bin/sh\n"})
     runner = Recorded(_sample(tool, "clean"))
     for value in (root / "inside", Path("relative"), tmp_path / "missing"):
-        report = _scan(
-            tmp_path, tool, runner, Subject.tree(root), **{field: value}
-        )
+        report = _scan(tmp_path, tool, runner, Subject.tree(root), **{field: value})
         assert (report.verdict, runner.calls) == ("error", 0), value
 
 
@@ -322,8 +321,20 @@ def test_osv_without_a_database_is_an_error(tmp_path):
 
 def _git(root: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@invalid",
-         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -410,9 +421,7 @@ def test_default_runner_reaches_a_real_process(tmp_path):
 
 
 def test_report_round_trips_and_ignores_new_optional_fields(tmp_path, tool):
-    report = _scan(
-        tmp_path, tool, Recorded(_sample(tool, "findings"), tool.found_exit)
-    )
+    report = _scan(tmp_path, tool, Recorded(_sample(tool, "findings"), tool.found_exit))
     data = json.loads(report.model_dump_json())
     assert load_report(json.dumps(data | {"added_later": 1})) == report
 

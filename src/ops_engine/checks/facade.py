@@ -14,7 +14,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .adapters import ADAPTERS, Invocation
@@ -33,8 +33,9 @@ class Profile:
     config: Path
     data_dir: Path | None = None
     timeout_seconds: int = 600
-    # Optional: pin the config as well. It is always recorded in the report.
-    config_sha256: str | None = None
+    # The pin of the config file, mandatory: the config is validated once and the
+    # tool is run on it several times, so it must be the same bytes every time.
+    config_sha256: str = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -101,12 +102,12 @@ class _Pins:
     executable: Path
     executable_sha256: str
     config: Path
-    config_sha256: str | None
+    config_sha256: str
 
     def verify(self) -> None:
         if _digest(self.executable) != self.executable_sha256:
             raise ScanError("executable does not match the pinned digest")
-        if self.config_sha256 and _digest(self.config) != self.config_sha256:
+        if _digest(self.config) != self.config_sha256:
             raise ScanError("config does not match the pinned digest")
 
 
@@ -247,9 +248,7 @@ def scan(
         tool["executable_sha256"] = _digest(executable)
         tool["config_sha256"] = _digest(config)
         pin = _pin(profile.executable_sha256, "executable")
-        config_pin = profile.config_sha256
-        if config_pin is not None:
-            config_pin = _pin(config_pin, "config")
+        config_pin = _pin(profile.config_sha256, "config")
         pins = _Pins(executable, pin, config, config_pin)
         pins.verify()
         adapter.validate_config(config)

@@ -168,3 +168,44 @@ def test_a_key_holds_no_path_of_the_machine(tmp_path):
 def test_an_error_report_has_no_waiver_keys(tmp_path):
     report = _scan(tmp_path, BETTERLEAKS, Recorded("x", 0))
     assert report.verdict == "error" and report.waiver_keys() == ()
+
+
+# --- two secrets on one line ----------------------------------------------------
+
+
+def _two_on_one_line(columns):
+    items = [
+        {
+            "RuleID": "github-pat",
+            "StartLine": 1,
+            "StartColumn": c,
+            "File": "@ROOT@/a.txt",
+        }
+        for c in columns
+    ]
+    return json.dumps(items)
+
+
+def test_two_secrets_of_one_rule_on_one_line_get_two_waiver_keys(tmp_path):
+    report = _scan(tmp_path, BETTERLEAKS, Recorded(_two_on_one_line([9, 60]), 3))
+    assert report.verdict == "fail", report.reason
+    assert [f.column for f in report.findings] == [9, 60]
+    assert len(set(report.waiver_keys())) == 2
+
+
+def test_the_column_is_part_of_the_order_and_of_the_report(tmp_path):
+    report = _scan(tmp_path, BETTERLEAKS, Recorded(_two_on_one_line([60, 9]), 3))
+    assert [f.column for f in report.findings] == [9, 60]
+    assert '"column":9' in report.model_dump_json()
+
+
+def test_the_recorded_findings_carry_their_column(tmp_path):
+    report = _scan(tmp_path, BETTERLEAKS, Recorded(_sample(BETTERLEAKS, "findings"), 3))
+    assert all(isinstance(f.column, int) for f in report.findings)
+
+
+def test_a_column_that_is_not_a_number_is_an_error(tmp_path):
+    bad = json.dumps(
+        [{"RuleID": "r", "StartLine": 1, "StartColumn": "9", "File": "@ROOT@/a.txt"}]
+    )
+    assert _scan(tmp_path, BETTERLEAKS, Recorded(bad, 3)).verdict == "error"

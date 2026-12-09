@@ -8,10 +8,11 @@ No scanner is run. Tool output is the recorded real output in ``samples/``,
 processes are stubs that dump what they were given.
 """
 
+import hashlib
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -80,6 +81,10 @@ def _run(tmp_path, runner, config=None, name="betterleaks", subject=None):
         profile.config.write_bytes(config)
     elif config is not None:
         profile.config.write_text(config, encoding="utf-8")
+    profile = replace(
+        profile,
+        config_sha256=hashlib.sha256(profile.config.read_bytes()).hexdigest(),
+    )
     from ops_engine.checks import Subject
 
     return scan(subject or Subject.tree(_tree(tmp_path)), profile, runner=runner)
@@ -122,7 +127,9 @@ def test_config_without_the_default_rules_is_refused_and_nothing_runs(tmp_path, 
 
 
 def test_config_that_extends_the_defaults_is_accepted(tmp_path):
-    config = '[extend]\nuseDefault = true\n\n[[rules]]\nid = "own"\nregex = "o"\n'
+    config = (
+        '[extend]\nuseDefault = true\n\n[[rules]]\nid = "custom-own"\nregex = "o"\n'
+    )
     report = _run(tmp_path, Watching(), config)
     assert report.verdict == "pass", report.reason
 
@@ -546,6 +553,7 @@ def test_a_tool_that_obeys_ignore_files_is_still_told_nothing_by_the_subject(
         executable=exe,
         executable_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
         config=profile.config,
+        config_sha256=profile.config_sha256,
     )
     files = {"d.txt": TOKEN_LINE, **IGNORE_FILES}
     root = _tree(tmp_path, files)
@@ -585,6 +593,7 @@ def _profile_in(tmp_path, directory):
         executable=tool,
         executable_sha256=hashlib.sha256(tool.read_bytes()).hexdigest(),
         config=config,
+        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
     )
 
 

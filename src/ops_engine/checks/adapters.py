@@ -85,6 +85,50 @@ _PROBLEM = re.compile(r"^\s*(?:\S+\s+)?(?:WRN|ERR|FTL|PNC)\b")
 _SUMMARY = re.compile(r"^\s*(?:\S+\s+)?WRN leaks found: \d+\s*$")
 
 
+# What a Betterleaks profile config may hold (an allowlist of keys, SR-016b): the
+# defaults and rules of our own. Everything else can take a finding away again
+# while the canary still passes: prefilter, filter, global allowlists, a rule that
+# redefines a default id (regex, path, entropy), rule allowlists, disabledRules.
+_RULE_KEYS = {"id", "description", "regex", "keywords"}
+
+
+def _allowed_config(parsed: dict) -> None:
+    def refuse(where: str, key: str):
+        raise ScanError(f"betterleaks config may not contain {key}{where}")
+
+    for key in parsed:
+        if key not in ("extend", "rules"):
+            refuse("", key)
+    for key in parsed["extend"]:
+        if key != "useDefault":
+            refuse(" in [extend]", key)
+    rules = parsed.get("rules", [])
+    if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+        raise ScanError("betterleaks config rules must be a list of tables")
+    for number, rule in enumerate(rules):
+        where = f" in rule {number}"
+        rule_id = rule.get("id")
+        if not isinstance(rule_id, str) or not rule_id.startswith("custom-"):
+            raise ScanError(
+                f"betterleaks rule {number} needs an id that starts with custom-, "
+                f"not a default rule id ({rule_id!r})"[:200]
+            )
+        for key in rule:
+            if key not in _RULE_KEYS:
+                refuse(where, key)
+        if not isinstance(rule.get("regex", ""), str):
+            raise ScanError(f"betterleaks rule {number}: regex is not a string")
+        if not isinstance(rule.get("description", ""), str):
+            raise ScanError(f"betterleaks rule {number}: description is not a string")
+        keywords = rule.get("keywords", [])
+        if not isinstance(keywords, list) or not all(
+            isinstance(k, str) for k in keywords
+        ):
+            raise ScanError(
+                f"betterleaks rule {number}: keywords is not a list of strings"
+            )
+
+
 class Betterleaks:
     """Secrets in the files of the subject.
 
@@ -134,14 +178,7 @@ class Betterleaks:
         extend = parsed.get("extend")
         if not isinstance(extend, dict) or extend.get("useDefault") is not True:
             raise ScanError(refusal)
-        # Nothing that takes a rule or a path class away again (LOW-1), and no
-        # second file that was not validated.
-        for key in ("disabledRules", "path", "url"):
-            if key in extend:
-                raise ScanError(f"betterleaks config may not set [extend] {key}")
-        for key in ("allowlist", "allowlists"):
-            if key in parsed:
-                raise ScanError(f"betterleaks config may not hold a global {key}")
+        _allowed_config(parsed)
 
     def canary_found(self, findings: list[Finding]) -> bool:
         return any(
@@ -193,7 +230,12 @@ class Betterleaks:
                 raise ScanError("betterleaks finding lacks a field")
             if type(line) is not int:
                 raise ScanError("betterleaks finding lacks a field")
-            findings.append(Finding(rule=rule, path=copy.original(path), line=line))
+            column = item.get("StartColumn")
+            if column is not None and type(column) is not int:
+                raise ScanError("betterleaks finding lacks a field")
+            findings.append(
+                Finding(rule=rule, path=copy.original(path), line=line, column=column)
+            )
         if bool(findings) != (returncode == self.FOUND):
             raise ScanError("betterleaks exit code and report disagree")
         return findings

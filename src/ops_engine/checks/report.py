@@ -45,6 +45,8 @@ class Finding(_Model):
     rule: str
     path: str
     line: int | None = None
+    # Where on the line: two secrets of one rule on one line are two findings.
+    column: int | None = None
     package: str | None = None
     version: str | None = None
     score: float | None = None
@@ -57,19 +59,21 @@ class Finding(_Model):
             self.rule,
             self.package or "",
             self.version or "",
+            -1 if self.column is None else self.column,
         )
 
     def waiver_key(self, subject_id: str) -> str:
         """A stable name for this finding on this subject, for waivers.
 
-        Built from rule, path inside the subject, line, package, version and the
-        subject identity only. Never from a tool's own fingerprint: Betterleaks
+        Built from rule, path inside the subject, line, column, package, version
+        and the subject identity only. Never from a tool's own fingerprint: Betterleaks
         puts the path of the (random) scan copy into it (SR-015 M6).
         """
         parts = [
             self.rule,
             self.path,
             self.line,
+            self.column,
             self.package,
             self.version,
             subject_id,

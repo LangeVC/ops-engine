@@ -70,7 +70,7 @@ def test_config_that_blinds_the_tool_is_refused_and_nothing_runs(
 
 
 def test_own_rules_are_still_fine(tmp_path):
-    config = OK + '\n[[rules]]\nid = "own"\nregex = "o"\n'
+    config = OK + '\n[[rules]]\nid = "custom-own"\nregex = "o"\n'
     assert _run(tmp_path, Watching(), config).verdict == "pass"
 
 
@@ -363,3 +363,179 @@ def test_an_optional_config_pin_is_verified(tmp_path):
     )
     assert bad.verdict == "error" and runner.calls == 0
     assert "config" in bad.reason
+
+
+# --- LOW-1 again: an allowlist of keys, not a denylist ------------------------------
+
+RULE = '\n[[rules]]\nid = "custom-x"\nregex = "x"\n'
+
+BLIND = {
+    # the probes of the review
+    "prefilter": (
+        OK + "prefilter = '''attributes[\"path\"].endsWith(\".py\")'''\n",
+        "prefilter",
+    ),
+    "global-filter": (
+        OK + "filter = '''finding[\"rule_id\"] != \"github-pat\"'''\n",
+        "filter",
+    ),
+    "default-rule-regex": (
+        OK + '\n[[rules]]\nid = "aws-access-token"\nregex = "x^"\n',
+        "aws-access-token",
+    ),
+    "default-rule-allowlist": (
+        OK
+        + '\n[[rules]]\nid = "aws-access-token"\n[[rules.allowlists]]\npaths = [".*"]\n',
+        "aws-access-token",
+    ),
+    "default-rule-entropy": (
+        OK + '\n[[rules]]\nid = "generic-api-key"\nentropy = 99.0\n',
+        "generic-api-key",
+    ),
+    # more keys, at every level
+    "custom-rule-allowlists": (
+        OK + RULE + "[[rules.allowlists]]\npaths = ['.*']\n",
+        "allowlists",
+    ),
+    "custom-rule-allowlist": (
+        OK + RULE + "[rules.allowlist]\npaths = ['.*']\n",
+        "allowlist",
+    ),
+    "custom-rule-entropy": (OK + RULE + "entropy = 99.0\n", "entropy"),
+    "custom-rule-path": (OK + RULE + 'path = "nothing"\n', "path"),
+    "custom-rule-secretGroup": (OK + RULE + "secretGroup = 9\n", "secretGroup"),
+    "custom-rule-skipReport": (OK + RULE + "skipReport = true\n", "skipReport"),
+    "custom-rule-tags": (OK + RULE + "tags = ['x']\n", "tags"),
+    "custom-rule-required": (OK + RULE + "[[rules.required]]\nid = 'y'\n", "required"),
+    "title": ('title = "mine"\n' + OK, "title"),
+    "minVersion": ('minVersion = "8.0.0"\n' + OK, "minVersion"),
+    "unknown-top-level": (OK + "\n[unknown]\nx = 1\n", "unknown"),
+    "unknown-in-extend": (OK + "somethingNew = 1\n", "somethingNew"),
+    "extend-disabledRules": (OK + "disabledRules = ['x']\n", "disabledRules"),
+}
+
+
+@pytest.mark.parametrize("config,key", BLIND.values(), ids=BLIND.keys())
+def test_only_known_harmless_keys_are_accepted_and_the_refusal_names_the_key(
+    tmp_path, config, key
+):
+    runner = Watching()
+    report = _run(tmp_path, runner, config)
+    assert report.verdict == "error"
+    assert runner.order == []
+    assert key in report.reason
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        'regex = "x"',
+        'id = "no-prefix"\nregex = "x"',
+        'id = "custom"\nregex = "x"',
+        'id = 5\nregex = "x"',
+        'id = "custom-x"\nregex = 5',
+        'id = "custom-x"\nregex = "x"\nkeywords = "x"',
+        'id = "custom-x"\nregex = "x"\nkeywords = [1]',
+        'id = "custom-x"\nregex = "x"\ndescription = 5',
+    ],
+    ids=[
+        "no-id",
+        "no-prefix",
+        "prefix-only",
+        "id-type",
+        "regex-type",
+        "kw-str",
+        "kw-int",
+        "desc-type",
+    ],
+)
+def test_a_rule_must_be_custom_and_well_formed(tmp_path, rule):
+    runner = Watching()
+    report = _run(tmp_path, runner, OK + "\n[[rules]]\n" + rule + "\n")
+    assert report.verdict == "error" and runner.order == []
+
+
+def test_a_rules_value_that_is_not_a_list_of_tables_is_refused(tmp_path):
+    for text in (OK + "rules = 5\n", OK + "rules = ['a']\n"):
+        runner = Watching()
+        assert _run(tmp_path, runner, text).verdict == "error"
+        assert runner.order == []
+
+
+def test_custom_rules_with_the_four_allowed_keys_are_accepted(tmp_path):
+    config = (
+        OK
+        + '\n[[rules]]\nid = "custom-a"\ndescription = "d"\nregex = "a+"\n'
+        + 'keywords = ["a", "b"]\n'
+        + '\n[[rules]]\nid = "custom-b"\nregex = "b"\n'
+    )
+    report = _run(tmp_path, Watching(), config)
+    assert report.verdict == "pass", report.reason
+
+
+# --- the config pin is mandatory ---------------------------------------------------
+
+
+def test_a_profile_cannot_be_built_without_a_config_pin():
+    with pytest.raises(TypeError):
+        from ops_engine.checks import Profile
+
+        Profile(
+            tool="betterleaks",
+            executable=Path("/x"),
+            executable_sha256="0" * 64,
+            config=Path("/y"),
+        )
+
+
+@pytest.mark.parametrize("pin", [None, "", "abc", 5])
+def test_scan_refuses_a_missing_or_malformed_config_pin(tmp_path, pin):
+    runner = Recorded("[]")
+    report = _clean_scan(tmp_path, runner=runner, config_sha256=pin)
+    assert report.verdict == "error" and runner.calls == 0
+    assert "config" in report.reason
+
+
+@pytest.mark.parametrize("tool", TOOLS, ids=lambda t: t.name)
+def test_the_config_pin_is_mandatory_for_every_tool(tmp_path, tool):
+    runner = Recorded("[]")
+    report = _scan(tmp_path, tool, runner, config_sha256=None)
+    assert report.verdict == "error" and runner.calls == 0
+
+
+def test_a_config_rewritten_after_validation_is_an_error(tmp_path):
+    profile = _profile(tmp_path, "betterleaks")
+    blind = OK + "prefilter = '''true'''\n"
+    seen = []
+
+    def rewrite_during_the_canary(argv, env, cwd, timeout):
+        seen.append(Path(argv[-1]).name)
+        if Path(argv[-1]).name == "canary":
+            profile.config.write_text(blind, encoding="utf-8")
+        return _canaried(Recorded("[]"))(argv, env, cwd, timeout)
+
+    report = scan(
+        Subject.tree(_tree(tmp_path)), profile, runner=rewrite_during_the_canary
+    )
+    assert report.verdict == "error" and seen == ["canary"]
+    assert "config" in report.reason
+
+
+def test_a_config_rewritten_before_the_first_run_never_runs(tmp_path):
+    profile = _profile(tmp_path, "betterleaks")
+    profile.config.write_text(OK + "prefilter = '''true'''\n", encoding="utf-8")
+    runner = Watching()
+    report = scan(Subject.tree(_tree(tmp_path)), profile, runner=runner)
+    assert report.verdict == "error" and runner.order == []
+
+
+# --- known: OSV-Scanner echoes paths unquoted --------------------------------------
+
+
+def test_known_osv_prints_the_subject_paths_unquoted_so_a_hostile_name_errors(tmp_path):
+    # Not fixed, recorded: a directory named ``level=error`` inside the subject
+    # appears in OSV's own info lines and makes the error-line rule fire. Every
+    # scan of such a tree is an ``error`` (fail-safe, never a false ``pass``).
+    line = "Scanned /x/subject/level=error/package-lock.json file and found 1 package"
+    runner = Recorded('{"results": []}', 0, line + "\n")
+    assert _scan(tmp_path, OSV, runner).verdict == "error"
