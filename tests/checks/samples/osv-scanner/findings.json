@@ -1,0 +1,17 @@
+{
+  "results": [
+    {
+      "source": {"path": "@ROOT@/requirements.txt", "type": "lockfile"},
+      "packages": [
+        {
+          "package": {"name": "somepkg", "version": "1.0.0", "ecosystem": "PyPI"},
+          "vulnerabilities": [{"id": "GHSA-test-0001"}, {"id": "MAL-0000-1"}],
+          "groups": [
+            {"ids": ["GHSA-test-0001"], "max_severity": "9.8"},
+            {"ids": ["MAL-0000-1"], "max_severity": ""}
+          ]
+        }
+      ]
+    }
+  ]
+}

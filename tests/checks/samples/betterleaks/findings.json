@@ -1,0 +1,22 @@
+[
+ {
+  "RuleID": "generic-api-key",
+  "Description": "Detected a Generic API Key",
+  "StartLine": 3,
+  "EndLine": 3,
+  "StartColumn": 1,
+  "EndColumn": 40,
+  "Match": "PLANTED-SECRET-VALUE",
+  "Secret": "PLANTED-SECRET-VALUE",
+  "Tags": [],
+  "Fingerprint": "app.py:generic-api-key:3",
+  "File": "@ROOT@/app.py",
+  "SymlinkFile": "",
+  "Commit": "",
+  "Entropy": 4.1,
+  "Author": "",
+  "Email": "",
+  "Date": "",
+  "Message": ""
+ }
+]
