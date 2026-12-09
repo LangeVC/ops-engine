@@ -88,11 +88,13 @@ import asyncio
 import fnmatch
 import logging
 import os
+import posixpath
 import re
 import tempfile
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional, Sequence
+from urllib.parse import unquote, urlsplit
 
 from ops_engine.adapters.base import ForgeAdapter
 from ops_engine.config_loader import (
@@ -348,30 +350,59 @@ def resolve_destinations(
     return layer2.resolve_destinations()
 
 
+def _remote_identity(dest: Destination) -> tuple[Optional[str], str]:
+    """``(host, path)`` of the remote a push to ``dest`` would reach (SR-001).
+
+    Read from the URL the push builds, ``https://<host>/<repo>.git``, so a host
+    that carries part of the path counts like the repository name. Spellings of
+    one remote compare equal: host case, userinfo, trailing dots and the default
+    port; path case, extra slashes, dot segments and ``.git`` suffixes. ``host``
+    is ``None`` when the destination resolves none.
+    """
+    host = MirrorHandler.destination_host(dest)
+    url = f"https://{(host or 'unresolved').strip()}/{dest.repo.strip()}"
+    try:
+        parts = urlsplit(url)
+        name, port, path = parts.hostname or "", parts.port, parts.path
+    except ValueError:  # not a URL git could push to either
+        name, port, path = (host or "").lower(), None, dest.repo
+    name = name.rstrip(".")
+    if port not in (None, 443):
+        name = f"{name}:{port}"
+    path = posixpath.normpath("/" + unquote(path).strip()).lower().strip("/")
+    while path.endswith(".git"):
+        path = path.removesuffix(".git").rstrip("/")
+    return (name if host else None), path
+
+
 def _strictest_visibility(destinations: Sequence[Destination]) -> list[Destination]:
     """Give every declaration of one repository its strictest visibility (SR-001).
 
-    Declarations are the same repository when forge and ``owner/name`` match,
-    ignoring case and a ``.git`` suffix. An undeclared visibility (refused)
-    beats ``public`` (gated), which beats ``private``; all roles count. Without
-    this, a second ``private`` entry would push past the public gate.
+    Two declarations are the same repository when they reach the same remote
+    (:func:`_remote_identity`), whatever their forge is called. Where one of
+    them resolves no host, the same forge and path count as the same. An
+    undeclared visibility (refused) beats ``public`` (gated), which beats
+    ``private``; all roles count. Without this, a second ``private`` entry would
+    push past the public gate.
     """
-
-    def key(dest: Destination) -> tuple[str, str]:
-        name = dest.repo.strip().strip("/").lower().removesuffix(".git")
-        return dest.forge.strip().lower(), name
 
     def rank(visibility: str) -> int:
         return {"private": 0, "public": 1}.get(visibility, 2)
 
-    strictest: dict[tuple[str, str], str] = {}
-    for dest in destinations:
-        held = strictest.get(key(dest))
-        if held is None or rank(dest.visibility) > rank(held):
-            strictest[key(dest)] = dest.visibility
+    identities = [
+        (*_remote_identity(dest), dest.forge.strip().lower()) for dest in destinations
+    ]
     result: list[Destination] = []
-    for dest in destinations:
-        visibility = strictest[key(dest)]
+    for dest, (host, path, forge) in zip(destinations, identities):
+        visibility = max(
+            (
+                other.visibility
+                for other, (ohost, opath, oforge) in zip(destinations, identities)
+                if opath == path
+                and (ohost == host if host and ohost else oforge == forge)
+            ),
+            key=rank,
+        )
         if visibility != dest.visibility:
             if dest.role == "mirror":
                 logger.warning(
@@ -396,8 +427,8 @@ def mirror_push_destinations(repo_config: Any) -> list[Destination]:
       ``enabled`` is disabled (the field's default);
     * destinations come from :meth:`RepoConfig.resolve_destinations`, so the
       deprecated ``mirror`` aliases count too;
-    * a repository declared more than once (same forge and name) is private
-      only if EVERY declaration says so, whatever its role;
+    * a repository declared more than once (same remote) is private only if
+      EVERY declaration says so, whatever its role;
     * a public destination and an undeclared visibility are never returned:
       public destinations keep the repository's own mirror workflow, and an
       undeclared visibility is refused fail-closed by :meth:`MirrorHandler.push_event`
