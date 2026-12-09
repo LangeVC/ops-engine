@@ -357,7 +357,10 @@ def mirror_push_destinations(repo_config: Any) -> list[Destination]:
 
     * ``mirror.enabled`` false (or a ``MirrorConfig`` whose ``enabled`` is
       false) means NOTHING is pushed — the repository is not synced;
-    * no mirror block means enabled;
+    * no mirror block means enabled; a ``mirror`` block that does not set
+      ``enabled`` is disabled (the field's default);
+    * destinations come from :meth:`RepoConfig.resolve_destinations`, so the
+      deprecated ``mirror`` aliases count too;
     * a public destination and an undeclared visibility are never returned:
       public destinations keep the repository's own mirror workflow, and an
       undeclared visibility is refused fail-closed by :meth:`MirrorHandler.push_event`
@@ -372,7 +375,7 @@ def mirror_push_destinations(repo_config: Any) -> list[Destination]:
         return []
     return [
         dest
-        for dest in (repo_config.destinations or [])
+        for dest in repo_config.resolve_destinations()
         if dest.role == "mirror" and dest.visibility == "private"
     ]
 
@@ -821,9 +824,8 @@ class MirrorHandler:
         Overwrite protection (SR-001, OE-036; for a direct call as well as via
         :meth:`ReconcileHandler.reconcile_mirror`). A destination head is only
         moved forward. A head that strictly contains the canonical tip is kept
-        and audited as ``mirror-ahead-kept``; only that case is overwritten when
-        the destination sets ``overwrite_ahead``, and then under a lease on the
-        tip that was read. A diverged head and an existing tag with another SHA
+        and audited as ``mirror-ahead-kept``. A diverged head and an existing tag
+        with another SHA
         are audited as ``mirror-refused`` (``reason=not-fast-forward`` or
         ``reason=tag-exists``) with both SHAs. A full sync knows no previous
         source tip, so a rebased branch is mirrored by its push event only. The
@@ -912,14 +914,9 @@ class MirrorHandler:
                     list(canonical) if wildcard
                     else [r.split(":", 1)[0] for r in refspecs]
                 )
-                leases: list[str] = []
-                kept: set[str] = set()
-                for ref in sorted(set(wanted) & set(blocked)):
+                kept = set(wanted) & set(blocked)
+                for ref in sorted(kept):
                     reason, msha, csha = blocked[ref]
-                    if reason == "ahead" and dest.overwrite_ahead:
-                        leases.append(f"--force-with-lease={ref}:{msha}")
-                        continue
-                    kept.add(ref)
                     if reason == "ahead":
                         record(
                             f"mirror-ahead-kept ref={ref} "
@@ -937,7 +934,7 @@ class MirrorHandler:
                     if not refspecs:
                         continue
                 push_env = _push_credential_env(dest, remote, credentials)
-                push_argv = ["git", "push", *leases, remote, *refspecs]
+                push_argv = ["git", "push", remote, *refspecs]
                 if runner is not None and not push_env:
                     pcode, _perr = await runner(push_argv, clone)
                 else:

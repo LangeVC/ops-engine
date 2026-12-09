@@ -657,9 +657,6 @@ class Destination(BaseModel):
     repo: str
     role: str = Field(default="mirror")  # "mirror" | "release" | "replica"
     visibility: str = Field(default="")  # "public" | "private" | ""
-    # OE-036 (D15): a mirror head that is AHEAD of the canonical side keeps its
-    # commits unless the destination opts in to overwriting it. Default off.
-    overwrite_ahead: bool = Field(default=False)
     # OE-037: the remote host. Empty means the forge's default host
     # (``DEFAULT_FORGE_HOSTS``); a mirror destination on any other forge must
     # declare it, or the configuration is refused at load.
@@ -669,6 +666,24 @@ class Destination(BaseModel):
     # distinct tokens and a Forgejo destination never receives the GitHub token.
     # A release destination without its own variable is refused.
     credential_variable: str = Field(default="")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _overwrite_ahead_is_removed(cls, data: Any) -> Any:
+        """Load a configuration that still carries ``overwrite_ahead``, and say so.
+
+        SR-001: no mirror push rewinds a destination, so the key has no effect.
+        """
+        if isinstance(data, dict) and "overwrite_ahead" in data:
+            warnings.warn(
+                f"destination {data.get('repo')}: 'overwrite_ahead' was removed "
+                "and has no effect; a mirror push never rewinds a destination. "
+                "Delete the key.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            data = {k: v for k, v in data.items() if k != "overwrite_ahead"}
+        return data
 
 
 class MirrorConfig(BaseModel):
