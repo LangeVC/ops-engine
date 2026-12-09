@@ -881,6 +881,78 @@ class ChecksConfig(BaseModel):
         return self
 
 
+_SOURCE_KINDS = ("branches", "pull_requests")
+_HEX40 = frozenset("0123456789abcdef")
+
+
+class SourceDeclaration(BaseModel):
+    """SR-020: what one endpoint may contribute to this repository.
+
+    Canonical stays one forge per repository. An endpoint named here may in
+    addition be a *source* for named branches (``accepts: [branches]`` with a
+    non-empty ``branches`` list) or for pull requests (``pull_requests``).
+    Without a declaration nothing is ever imported.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    forge: str
+    repo: str
+    accepts: list[str]
+    branches: list[str] = Field(default_factory=list)
+    host: str = ""
+
+    @field_validator("forge", "repo")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("must be a non-empty string")
+        return value.strip()
+
+    @field_validator("accepts")
+    @classmethod
+    def _known_kinds(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("accepts must name at least one of branches, pull_requests")
+        unknown = [k for k in value if k not in _SOURCE_KINDS]
+        if unknown:
+            raise ValueError(
+                f"accepts has unknown kind(s) {unknown}; use {list(_SOURCE_KINDS)}"
+            )
+        return list(dict.fromkeys(value))
+
+    @field_validator("branches")
+    @classmethod
+    def _branch_names(cls, value: list[str]) -> list[str]:
+        if any(not isinstance(b, str) or not b.strip() for b in value):
+            raise ValueError("branches entries must be non-empty names")
+        return [b.strip() for b in value]
+
+    @model_validator(mode="after")
+    def _branches_need_a_list(self) -> "SourceDeclaration":
+        if "branches" in self.accepts and not self.branches:
+            raise ValueError("accepts 'branches' needs a non-empty branches list")
+        return self
+
+    @property
+    def endpoint(self) -> tuple[str, str]:
+        return (self.forge.lower(), self.repo.lower())
+
+
+def import_is_noop(sha: Any, known_shas: Any) -> bool:
+    """SR-020: an already known (or unusable) SHA is never imported again.
+
+    An endpoint that is both source and destination sees its own pushes come
+    back; recognising the SHA stops the cycle. Comparison is case-insensitive.
+    """
+    if not isinstance(sha, str):
+        return True
+    candidate = sha.strip().lower()
+    if len(candidate) != 40 or not set(candidate) <= _HEX40:
+        return True
+    return candidate in {str(k).strip().lower() for k in known_shas}
+
+
 # --- Aggregate Configs ---
 
 
@@ -898,6 +970,8 @@ class RepoConfig(BaseModel):
     reconcile: Optional[ReconcileConfig] = None
     auto_merge: Optional[MergeConfig] = None
     checks: Optional[ChecksConfig] = None  # SR-011
+    # SR-020: additive; absent means nothing is ever imported.
+    sources: list[SourceDeclaration] = Field(default_factory=list)
     mirror: Optional[MirrorConfig] = None
     notifications: Optional[NotificationConfig] = None
     # v3.2 (DST-001): the canonical destination list. The forge is a value here,
@@ -1082,6 +1156,23 @@ class RepoConfig(BaseModel):
         """
         return tuple((e.path, e.blob) for e in self.visibility_exceptions)
 
+    def sources_accepting(self, kind: str) -> list[SourceDeclaration]:
+        """Declared sources that accept ``kind`` (``branches``/``pull_requests``)."""
+        return [s for s in self.sources if kind in s.accepts]
+
+    def looped_endpoints(self) -> list[tuple[str, str]]:
+        """Endpoints declared as both source and destination (SR-020).
+
+        Callers pair this with :func:`import_is_noop` so such an endpoint
+        cannot re-import its own pushes.
+        """
+        dest = {(d.forge.lower(), d.repo.lower()) for d in self.resolve_destinations()}
+        out: list[tuple[str, str]] = []
+        for s in self.sources:
+            if s.endpoint in dest and s.endpoint not in out:
+                out.append(s.endpoint)
+        return out
+
     def resolve_destinations(self) -> list[Destination]:
         """Resolve this repo's destinations into a :class:`Destination` list.
 
@@ -1152,6 +1243,13 @@ class RepoConfig(BaseModel):
                 _OPS_YAML_FILENAME,
                 detail="'checks' is set by the org config only, not by .ops.yaml",
             )
+        if "sources" in layer3.model_fields_set:
+            # SR-020: what may be imported into a repository is the operator's
+            # decision, never the repository's own.
+            raise OpsYamlError(
+                _OPS_YAML_FILENAME,
+                detail="'sources' is set by the org config only, not by .ops.yaml",
+            )
         overrides = {field: getattr(layer3, field) for field in layer3.model_fields_set}
         merged = self.model_copy(update=overrides, deep=True)
         # model_copy does not revalidate: a Layer 3 that sets the globs empty over
@@ -1194,6 +1292,14 @@ class OrgConfig(BaseModel):
             raise ConfigSectionError(
                 "checks",
                 detail="'checks' is a repository-level section; an org-level "
+                "block would be ignored, so it is refused",
+            )
+        if isinstance(data, dict) and any(
+            isinstance(k, str) and k.strip().lower() == "sources" for k in data
+        ):
+            raise ConfigSectionError(
+                "sources",
+                detail="'sources' is a repository-level section; an org-level "
                 "block would be ignored, so it is refused",
             )
         return data
@@ -1347,6 +1453,7 @@ class OpsEngineConfig(BaseModel):
             reconcile=repo_specific.reconcile or org_config.reconcile,
             auto_merge=repo_specific.auto_merge or org_config.auto_merge,
             checks=repo_specific.checks,  # SR-011, repo-specific only
+            sources=repo_specific.sources,  # SR-020, repo-specific only
             mirror=repo_specific.mirror,  # no org default (repo-specific only)
             notifications=repo_specific.notifications or org_config.notifications,
             destinations=repo_specific.destinations,  # no org default (repo-specific only)
@@ -1395,6 +1502,10 @@ def load_ops_yaml(repo_dir: Path | str) -> Optional[RepoConfig]:
     if "checks" in raw:
         raise OpsYamlError(
             path, detail="'checks' is set by the org config only, not by .ops.yaml"
+        )
+    if "sources" in raw:
+        raise OpsYamlError(
+            path, detail="'sources' is set by the org config only, not by .ops.yaml"
         )
     try:
         return RepoConfig.model_validate(
