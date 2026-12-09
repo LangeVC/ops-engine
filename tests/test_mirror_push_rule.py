@@ -304,3 +304,28 @@ def test_a_public_alias_stops_the_private_destination():
         visibility_candidate_globs=["docs/**"],
     )
     assert mirror_push_destinations(cfg) == []
+
+
+def _hosted(forge, visibility, role="mirror", host="", repo="o/app"):
+    return Destination(forge=forge, host=host, repo=repo, role=role, visibility=visibility)
+
+
+def test_a_private_entry_under_another_forge_name_stops_at_the_public_declaration():
+    cfg = RepoConfig(
+        destinations=[
+            _hosted("github", "public", role="release"),
+            _hosted("gitlab", "private", host="github.com"),
+        ],
+        visibility_candidate_globs=["docs/**"],
+    )
+    assert mirror_push_destinations(cfg) == []
+
+
+def test_a_declaration_without_a_host_still_counts_for_its_forge():
+    cfg = RepoConfig(
+        destinations=[
+            _hosted("forgejo", "public", role="release"),
+            _hosted("forgejo", "private", host="git.example.org"),
+        ],
+    )
+    assert mirror_push_destinations(cfg) == []

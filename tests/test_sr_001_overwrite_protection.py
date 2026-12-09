@@ -406,3 +406,45 @@ def test_the_verify_path_writes_nothing_even_with_duplicates(world):
         )
     )
     assert calls == []
+
+
+# -- the same repository is the same remote URL, whatever the forge is called --
+
+
+SAME_REMOTE = {
+    "gitlab-name": dict(forge="gitlab", host="github.com"),
+    "forgejo-name": dict(forge="forgejo", host="github.com"),
+    "host-case": dict(forge="forgejo", host="GitHub.COM"),
+    "default-port": dict(forge="forgejo", host="github.com:443"),
+    "empty-port": dict(forge="forgejo", host="github.com:"),
+    "trailing-dot": dict(forge="forgejo", host="github.com."),
+    "dot-and-port": dict(forge="forgejo", host="github.com.:443"),
+    "userinfo": dict(forge="forgejo", host="git@github.com"),
+    "owner-in-host": dict(forge="forgejo", host="github.com/exampleorg", repo="app"),
+    "git-suffix": dict(forge="forgejo", host="github.com", repo="ExampleOrg/App.git"),
+    "trailing-slash": dict(forge="forgejo", host="github.com", repo="exampleorg/app/"),
+    "double-slash": dict(forge="forgejo", host="github.com", repo="exampleorg//app"),
+    "dot-segment": dict(forge="forgejo", host="github.com", repo="exampleorg/x/../app"),
+}
+
+
+@pytest.mark.parametrize("path", ["event", "sync"])
+@pytest.mark.parametrize("spelling", list(SAME_REMOTE))
+def test_another_spelling_of_the_remote_does_not_open_the_gate(world, monkeypatch, path, spelling):
+    sha = _commit_planning(world)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")  # never the network
+    fields = {"repo": "exampleorg/app", **SAME_REMOTE[spelling]}
+    world.rewrite(f"https://{fields['host']}/{fields['repo']}.git")
+    dests = [_declared("public"), Destination(role="mirror", visibility="private", **fields)]
+    audit = _write(world, path, dests, sha)
+    assert not world.exists(MAIN), audit
+    assert audit and all(l.startswith("mirror-refused") for l in audit)
+
+
+@pytest.mark.parametrize("host", ["git.example.org", "github.com:8443", "github.com.example.org"])
+def test_the_same_name_on_another_host_is_another_repository(world, host):
+    sha = _commit_planning(world)
+    world.rewrite(f"https://{host}/exampleorg/app.git")
+    private = Destination(forge="github", host=host, repo="exampleorg/app", visibility="private")
+    audit = _write(world, "event", [_declared("public", "release"), private], sha)
+    assert world.tip() == sha and audit[-1].endswith("exit=0")
