@@ -370,7 +370,9 @@ def test_rel020_mirror_tag_verify_refuses_by_name_when_targets_differ():
     assert commit_b in r.stderr
 
 
-def _run_push(tmp: Path, mirror_tag: str, github_sha=None, drop_source_tag=False):
+def _run_push(
+    tmp: Path, mirror_tag: str, github_sha=None, drop_source_tag=False, event="push"
+):
     """Run the extracted ``_push_mirror_tag`` from a checkout whose annotated tag
     was degraded to a lightweight ref, against a local bare mirror that holds
     ``mirror_tag``: nothing ("absent"), a tag on another commit ("other"), a
@@ -408,6 +410,7 @@ def _run_push(tmp: Path, mirror_tag: str, github_sha=None, drop_source_tag=False
             **os.environ,
             "GH_MIRROR_TOKEN": "test-dummy-token",
             "GITHUB_SHA": github_sha or release,
+            "GITHUB_EVENT_NAME": event,
         },
     )
     held = subprocess.run(
@@ -440,6 +443,25 @@ def test_mirror_tag_push_refuses_a_tag_that_is_not_the_triggering_commit(tmp_pat
     assert result.returncode != 0
     assert held == ""
     assert "reason=tag-source-moved" in result.stderr
+
+
+def test_mirror_tag_push_of_an_older_tag_from_a_dispatch_run(tmp_path):
+    """A dispatch run carries the head of the dispatched branch in GITHUB_SHA, not
+    the commit of the tag being released."""
+    result, held, _older, tag_object = _run_push(
+        tmp_path, "absent", github_sha="1" * 40, event="workflow_dispatch"
+    )
+    assert result.returncode == 0, result.stderr
+    assert held == tag_object
+
+
+def test_mirror_credential_header_is_scoped_to_github():
+    """The mirror token must not travel to any other host, the canonical forge
+    included: the header is keyed to https://github.com/."""
+    for path in (".forgejo/workflows/mirror.yml", ".forgejo/workflows/forgejo-release.yml"):
+        text = (REPO_ROOT / path).read_text(encoding="utf-8")
+        assert "http.https://github.com/.extraHeader" in text, path
+        assert not re.search(r"[\"=]http\.extraHeader", text), path
 
 
 def test_mirror_tag_push_names_a_failed_tag_fetch(tmp_path):

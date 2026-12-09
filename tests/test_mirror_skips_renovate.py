@@ -102,6 +102,7 @@ def _run_mirror(work: Path, ref: str) -> subprocess.CompletedProcess:
         **os.environ,
         "GITHUB_REF": ref,
         "GITHUB_SHA": sha,
+        "GITHUB_EVENT_NAME": "push",
         "GH_MIRROR_TOKEN": "test-token",
     }
     return subprocess.run(
