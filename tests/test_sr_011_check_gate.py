@@ -584,6 +584,43 @@ class TestRuleCount:
         assert reasons(d) == {"secrets": "unreadable"}
 
 
+class TestRound3:
+    def w(self, rule):
+        return {"check": "secrets", "rule": rule, "subject": SHA,
+                "reason": "r", "expires": "2026-12-31T00:00:00Z"}
+
+    def test_repeated_rule_entry_is_unreadable_not_waivable(self):
+        s = status("secrets", state="failure")
+        s["description"] += " rules=a,a nrules=2"
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert not d.allowed and reasons(d) == {"secrets": "unreadable"}
+
+    def test_huge_nrules_is_unreadable_and_never_raises(self):
+        s = status("secrets", state="failure")
+        s["description"] += " rules=a nrules=" + "9" * 5000
+        d = gate(repo(waivers=[self.w("a")]), [s, status("deps")])
+        assert not d.allowed and reasons(d) == {"secrets": "unreadable"}
+
+    def test_parser_returns_none_for_huge_count(self):
+        assert cg.parse_verdict_description(
+            f"ops-check/1 subject={SHA} direction=inbound nrules=" + "1" * 10000
+        ) is None
+
+    def test_huge_version_is_unreadable_and_never_raises(self):
+        s = status("secrets")
+        s["description"] = f"ops-check/{'9' * 5000} subject={SHA} direction=inbound"
+        d = gate(repo(), [s, status("deps")])
+        assert reasons(d) == {"secrets": "unreadable"}
+
+    def test_org_level_checks_block_is_refused_loudly(self):
+        with pytest.raises((ValueError, TypeError), match="checks"):
+            OpsEngineConfig.load({"orgs": {"Org": {"checks": checks_cfg(), "repositories": {}}}})
+
+    def test_org_level_checks_null_is_refused_too(self):
+        with pytest.raises((ValueError, TypeError), match="checks"):
+            OpsEngineConfig.load({"orgs": {"Org": {"checks": None}}})
+
+
 class TestConfigHardening:
     def test_blank_required_check_is_refused(self):
         for bad in ("", "  "):
