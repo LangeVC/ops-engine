@@ -230,6 +230,8 @@ class Dump:
     """A stand-in tool that reports what it was given."""
 
     agentic = False
+    findings_exit = 7
+    exit_proof = "a stand-in"
     control_files = frozenset()
     canary_files: ClassVar[dict] = {}
     env_allowlist = frozenset()
@@ -591,7 +593,7 @@ class Hijackable(Agentic):
     echo HIJACKED`` runs ``echo HIJACKED``, not the pinned tool."""
 
     def command(self, run):
-        return [str(run.executable), "echo", "HIJACKED"], {}
+        return [str(run.executable), "echo", "HIJACKED", str(run.target)], {}
 
 
 def test_an_agentic_executable_path_with_an_equals_sign_is_refused(tmp_path):

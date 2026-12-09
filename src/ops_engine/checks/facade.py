@@ -10,6 +10,7 @@ verdict ``error``, which no consumer may treat as ``pass``.
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -32,6 +33,8 @@ class Profile:
     config: Path
     data_dir: Path | None = None
     timeout_seconds: int = 600
+    # Optional: pin the config as well. It is always recorded in the report.
+    config_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,47 @@ def _trusted(path: Path, subject: Subject, label: str) -> Path:
     return resolved
 
 
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# An error-level line of any tool: zerolog console (ERR, FTL, PNC), logfmt and JSON
+# lines (TruffleHog logs errors as JSON lines and still exits 0, SR-015 M12).
+_ERROR_LINE = re.compile(
+    r"^\s*(?:\S+\s+)?(?:ERR|ERROR|FTL|FATAL|PNC|PANIC)\b"
+    r"|(?i:\blevel=(?:error|fatal|panic)\b)"
+    r'|(?i:"level"\s*:\s*"(?:error|fatal|panic)")'
+)
+
+
+def _pin(value, label: str) -> str:
+    text = value.lower() if isinstance(value, str) else ""
+    if not _SHA256.fullmatch(text):
+        raise ScanError(f"profile {label} pin is not a sha256 digest")
+    return text
+
+
+@dataclass(frozen=True)
+class _Pins:
+    executable: Path
+    executable_sha256: str
+    config: Path
+    config_sha256: str | None
+
+    def verify(self) -> None:
+        if _digest(self.executable) != self.executable_sha256:
+            raise ScanError("executable does not match the pinned digest")
+        if self.config_sha256 and _digest(self.config) != self.config_sha256:
+            raise ScanError("config does not match the pinned digest")
+
+
+def _exit_contract(adapter) -> None:
+    code = getattr(adapter, "findings_exit", None)
+    proof = getattr(adapter, "exit_proof", None)
+    if type(code) is not int or code <= 0:
+        raise ScanError("adapter does not declare the exit code of a finding")
+    if not isinstance(proof, str) or not proof.strip():
+        raise ScanError("adapter does not show where its exit codes were measured")
+
+
 # The whole environment of a tool. An adapter adds its own variables on top and
 # may replace none of these.
 BASE_ENV = ("PATH", "HOME", "TMPDIR")
@@ -104,6 +148,7 @@ def _execute(
     runner: Runner,
     invocation: Invocation,
     timeout: int,
+    pins: _Pins,
 ) -> tuple[ToolRun, str, str]:
     """One tool process: argv and environment are decided here, not by the adapter.
 
@@ -111,7 +156,13 @@ def _execute(
     variables, so a runner that hands over its own environment still cannot
     leak it (a Docker socket variable, tokens) into a tool that acts on its own.
     """
+    pins.verify()  # the binary may have changed since the last run
     argv, extra = adapter.command(invocation)
+    # A tool may read a target that is not a path as a package name (GuardDog).
+    if not invocation.target.is_dir():
+        raise ScanError("target does not exist")
+    if str(invocation.target) not in argv:
+        raise ScanError("target is not on the command line")
     env = _tool_environment(adapter, invocation.workdir, extra)
     if adapter.agentic:
         # env reads a leading NAME=value as an assignment, also inside a path:
@@ -120,14 +171,24 @@ def _execute(
             raise ScanError("an agentic tool path may not contain '='")
         argv = [_ENV, "-i", *(f"{k}={v}" for k, v in env.items()), *argv]
     done = runner(argv, env, invocation.workdir, timeout)
-    return (
-        done,
-        done.stdout.decode("utf-8"),
-        done.stderr.decode("utf-8", errors="replace"),
-    )
+    stderr = done.stderr.decode("utf-8", errors="replace")
+    for line in _ANSI.sub("", stderr).splitlines():
+        if _ERROR_LINE.search(line):
+            raise ScanError("tool logged an error")
+    return done, done.stdout.decode("utf-8"), stderr
 
 
-def _prove_canary(adapter, runner, executable, config, data_dir, base, timeout):
+def _judge(adapter, done: ToolRun, out: str, err: str, copy: ScanCopy):
+    """The adapter reads; the facade then holds it to its declared exit code."""
+    findings = adapter.read(done.returncode, out, err, copy)
+    if done.returncode not in (0, adapter.findings_exit):
+        raise ScanError(f"tool did not complete (exit {done.returncode})")
+    if bool(findings) != (done.returncode == adapter.findings_exit):
+        raise ScanError("exit code and report disagree")
+    return findings
+
+
+def _prove_canary(adapter, runner, executable, config, data_dir, base, timeout, pins):
     """The tool must find a known secret with this config before it judges a
     subject. A tool that cannot has no rules, and its ``pass`` means nothing."""
     if not adapter.canary_files:
@@ -143,9 +204,10 @@ def _prove_canary(adapter, runner, executable, config, data_dir, base, timeout):
         runner,
         Invocation(executable, config, data_dir, workdir, root),
         timeout,
+        pins,
     )
-    findings = adapter.read(
-        done.returncode, out, err, ScanCopy(root=root, identity="canary", renamed={})
+    findings = _judge(
+        adapter, done, out, err, ScanCopy(root=root, identity="canary", renamed={})
     )
     if not adapter.canary_found(findings):
         raise ScanError("canary not detected, the tool would pass what it cannot see")
@@ -173,6 +235,7 @@ def scan(
         adapter = ADAPTERS.get(name) if isinstance(name, str) else None
         if adapter is None:
             raise ScanError("unknown tool")
+        _exit_contract(adapter)
         timeout = profile.timeout_seconds
         if type(timeout) is not int or timeout <= 0:
             raise ScanError("profile timeout_seconds must be a positive integer")
@@ -183,15 +246,21 @@ def scan(
             data_dir = _trusted(data_dir, subject, "data_dir")
         tool["executable_sha256"] = _digest(executable)
         tool["config_sha256"] = _digest(config)
-        if tool["executable_sha256"] != profile.executable_sha256:
-            raise ScanError("executable does not match the pinned digest")
+        pin = _pin(profile.executable_sha256, "executable")
+        config_pin = profile.config_sha256
+        if config_pin is not None:
+            config_pin = _pin(config_pin, "config")
+        pins = _Pins(executable, pin, config, config_pin)
+        pins.verify()
         adapter.validate_config(config)
 
         with tempfile.TemporaryDirectory(prefix="scan-") as temporary:
             base = Path(temporary).resolve()
             copy = materialise(subject, base / "subject", adapter.control_files)
             identity = copy.identity
-            _prove_canary(adapter, runner, executable, config, data_dir, base, timeout)
+            _prove_canary(
+                adapter, runner, executable, config, data_dir, base, timeout, pins
+            )
             workdir = base / "work"
             workdir.mkdir()
             done, out, err = _execute(
@@ -199,8 +268,9 @@ def scan(
                 runner,
                 Invocation(executable, config, data_dir, workdir, copy.root),
                 timeout,
+                pins,
             )
-            findings = adapter.read(done.returncode, out, err, copy)
+            findings = _judge(adapter, done, out, err, copy)
         findings = sorted(findings, key=lambda finding: finding.sort_key())
         return report("fail" if findings else "pass", findings=findings)
     except ScanError as exc:

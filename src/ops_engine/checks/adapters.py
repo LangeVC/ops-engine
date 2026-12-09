@@ -52,6 +52,12 @@ class Adapter(Protocol):
     # An agentic tool runs under ``env -i`` and may add only these variables.
     agentic: bool
     env_allowlist: frozenset[str]
+    # The exit code the tool is forced to return when it found something (a flag
+    # if it needs one), and where that was measured. Exit 0 then always means "no
+    # findings". The facade refuses an adapter without both: TruffleHog, Grype,
+    # yara and GuardDog exit 0 with findings unless forced (SR-015 M12).
+    findings_exit: int
+    exit_proof: str
 
     def validate_config(self, config: Path) -> None:
         """Raise ``ScanError`` for a config that would make the tool blind."""
@@ -101,6 +107,11 @@ class Betterleaks:
     FOUND = 3
     agentic = False
     env_allowlist: frozenset[str] = frozenset()
+    findings_exit = FOUND
+    exit_proof = (
+        "SR-015 adapter runs: --exit-code=3 gave 3 with findings (bl-allow-defaultcfg) "
+        "and 0 without (bl-skip-ok)"
+    )
 
     # SR-015 M1: a config without ``[extend] useDefault = true`` has zero rules,
     # and a scan with it passes. The canary is a GitHub token shape that
@@ -123,6 +134,14 @@ class Betterleaks:
         extend = parsed.get("extend")
         if not isinstance(extend, dict) or extend.get("useDefault") is not True:
             raise ScanError(refusal)
+        # Nothing that takes a rule or a path class away again (LOW-1), and no
+        # second file that was not validated.
+        for key in ("disabledRules", "path", "url"):
+            if key in extend:
+                raise ScanError(f"betterleaks config may not set [extend] {key}")
+        for key in ("allowlist", "allowlists"):
+            if key in parsed:
+                raise ScanError(f"betterleaks config may not hold a global {key}")
 
     def canary_found(self, findings: list[Finding]) -> bool:
         return any(
@@ -181,12 +200,23 @@ class Betterleaks:
 
 
 class OsvScanner:
-    """Known vulnerable and known malicious dependencies, offline."""
+    """Known vulnerable and known malicious dependencies, offline.
+
+    A subject without a supported manifest is an ``error`` (exit 128), never a
+    ``pass``: the tool looked at nothing. So this check is required only where
+    manifests exist; a workflow decides that from the repository, not the
+    adapter, and must not make the check required where there are none (SR-015 M7).
+    """
 
     control_files = frozenset({"osv-scanner.toml"})
     canary_files: ClassVar[dict[str, str]] = {}
     agentic = False
     env_allowlist: frozenset[str] = frozenset()
+    findings_exit = 1
+    exit_proof = (
+        "SR-015 adapter runs with --all-vulns: exit 1 with findings (osv-deps), "
+        "0 for none, 128 for no packages"
+    )
 
     def validate_config(self, config: Path) -> None:
         return None
