@@ -9,7 +9,7 @@ import hashlib
 import re
 import warnings
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
 from pydantic import (
@@ -803,6 +803,84 @@ class VisibilityException(BaseModel):
         return value
 
 
+# --- SR-011: check gate configuration (one block; the gate itself is in
+# ``ops_engine.modules.check_gate`` and knows no scanner) ---
+
+
+class CheckGateConfig(BaseModel):
+    """Required checks for one gate (inbound or outbound).
+
+    ``mode`` defaults to ``observe``: report, never block.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["observe", "enforce"] = "observe"
+    required: list[str] = Field(default_factory=list)
+
+    @field_validator("required")
+    @classmethod
+    def _names_not_blank(cls, value: list[str]) -> list[str]:
+        if any(not name.strip() for name in value):
+            raise ValueError("a required check name must not be blank")
+        return value
+
+
+class CheckWaiver(BaseModel):
+    """A time-boxed excuse for one rule of one check on one exact subject."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    check: str
+    rule: str
+    subject: str  # full commit SHA or "sha256:<64 hex>"
+    reason: str
+    expires: str  # ISO-8601 with a time zone
+
+    @field_validator("check", "rule", "reason")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("subject")
+    @classmethod
+    def _full_subject(cls, value: str) -> str:
+        from ops_engine.modules.check_gate import is_subject_id
+
+        if not is_subject_id(value):
+            raise ValueError("must be a full lower-case SHA or 'sha256:<64 hex>'")
+        return value
+
+    @field_validator("expires")
+    @classmethod
+    def _zoned_timestamp(cls, value: str) -> str:
+        from ops_engine.modules.check_gate import parse_timestamp
+
+        parse_timestamp(value)
+        return value
+
+
+class ChecksConfig(BaseModel):
+    """Named check verdicts the engine requires, read from the commit statuses
+    of one designated identity. Absent section: nothing is checked."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identity: str = ""
+    inbound: Optional[CheckGateConfig] = None
+    outbound: Optional[CheckGateConfig] = None
+    waivers: list[CheckWaiver] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _required_checks_need_an_identity(self) -> "ChecksConfig":
+        wants = any(g is not None and g.required for g in (self.inbound, self.outbound))
+        if wants and not self.identity.strip():
+            raise ValueError("required checks need the designated 'identity'")
+        return self
+
+
 # --- Aggregate Configs ---
 
 
@@ -819,6 +897,7 @@ class RepoConfig(BaseModel):
     release: Optional[ReleaseConfig] = None
     reconcile: Optional[ReconcileConfig] = None
     auto_merge: Optional[MergeConfig] = None
+    checks: Optional[ChecksConfig] = None  # SR-011
     mirror: Optional[MirrorConfig] = None
     notifications: Optional[NotificationConfig] = None
     # v3.2 (DST-001): the canonical destination list. The forge is a value here,
@@ -1066,6 +1145,13 @@ class RepoConfig(BaseModel):
         exactly what the most-local declaration said: no field is a union that
         requires reading two files to know its value.
         """
+        if "checks" in layer3.model_fields_set:
+            # SR-011: .ops.yaml belongs to the repository under check; it must
+            # not replace, clear or loosen its own gate. Layer 2 only.
+            raise OpsYamlError(
+                _OPS_YAML_FILENAME,
+                detail="'checks' is set by the org config only, not by .ops.yaml",
+            )
         overrides = {field: getattr(layer3, field) for field in layer3.model_fields_set}
         merged = self.model_copy(update=overrides, deep=True)
         # model_copy does not revalidate: a Layer 3 that sets the globs empty over
@@ -1098,6 +1184,20 @@ class GithubIdentity(BaseModel):
 
 
 class OrgConfig(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _checks_are_repository_level(cls, data: Any) -> Any:
+        """SR-011: ``checks`` has no org default; refuse it rather than drop it."""
+        if isinstance(data, dict) and any(
+            isinstance(k, str) and k.strip().lower() == "checks" for k in data
+        ):
+            raise ConfigSectionError(
+                "checks",
+                detail="'checks' is a repository-level section; an org-level "
+                "block would be ignored, so it is refused",
+            )
+        return data
+
     # Forge identity attributes, stored under the canonical ``lower_name`` key.
     # These are data (attributes), never the key used to look a config up.
     forgejo: Optional[ForgejoIdentity] = None
@@ -1128,6 +1228,7 @@ _DECLARED_SECTIONS: dict[str, type[BaseModel]] = {
     "auto_merge": MergeConfig,
     "mirror": MirrorConfig,
     "notifications": NotificationConfig,
+    "checks": ChecksConfig,  # SR-011
 }
 
 
@@ -1245,6 +1346,7 @@ class OpsEngineConfig(BaseModel):
             release=repo_specific.release or org_config.release,
             reconcile=repo_specific.reconcile or org_config.reconcile,
             auto_merge=repo_specific.auto_merge or org_config.auto_merge,
+            checks=repo_specific.checks,  # SR-011, repo-specific only
             mirror=repo_specific.mirror,  # no org default (repo-specific only)
             notifications=repo_specific.notifications or org_config.notifications,
             destinations=repo_specific.destinations,  # no org default (repo-specific only)
@@ -1289,6 +1391,10 @@ def load_ops_yaml(repo_dir: Path | str) -> Optional[RepoConfig]:
     if not isinstance(raw, dict):
         raise OpsYamlError(
             path, detail=f"expected a mapping, got {type(raw).__name__}"
+        )
+    if "checks" in raw:
+        raise OpsYamlError(
+            path, detail="'checks' is set by the org config only, not by .ops.yaml"
         )
     try:
         return RepoConfig.model_validate(
