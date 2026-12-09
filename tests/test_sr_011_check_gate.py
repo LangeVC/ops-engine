@@ -621,6 +621,68 @@ class TestRound3:
             OpsEngineConfig.load({"orgs": {"Org": {"checks": None}}})
 
 
+class TestRound4:
+    @pytest.mark.parametrize("bad", [["success"], {"x": 1}, 5, None])
+    def test_unhashable_or_odd_state_blocks_without_raising(self, bad):
+        s = status("secrets")
+        s["state"] = bad
+        d = gate(repo(), [s, status("deps")])
+        assert not d.allowed
+
+    def test_status_key_unhashable_blocks(self):
+        s = status("secrets")
+        s["state"] = None
+        s["status"] = ["x"]
+        assert not gate(repo(), [s, status("deps")]).allowed
+
+    @pytest.mark.parametrize("junk", [None, "x", ["x"], 5, b"x"])
+    def test_non_mapping_item_blocks(self, junk):
+        d = gate(repo(), both_pass() + [junk])
+        assert not d.allowed
+        assert all(o.reason == "unreadable" for o in d.outcomes)
+
+    @pytest.mark.parametrize("bad", [None, 5, "abc"])
+    def test_non_list_statuses_block(self, bad):
+        assert not gate(repo(), bad).allowed
+
+    def test_observe_mode_still_never_blocks_on_junk(self):
+        cfg = repo(inbound={"mode": "observe", "required": ["secrets"]})
+        assert gate(cfg, [None]).allowed
+
+    def test_absent_config_ignores_junk(self):
+        assert gate(RepoConfig(), None).allowed
+
+    def test_odd_field_types_never_raise(self):
+        for key, val in [("created_at", {"a": 1}), ("created_at", 1.5),
+                         ("created_at", "99999-01-01T00:00:00Z"),
+                         ("context", ["s"]), ("creator", ["bot"]),
+                         ("description", b"x"), ("target_url", 5)]:
+            s = status("secrets")
+            s[key] = val
+            gate(repo(), [s, status("deps")])
+
+    @pytest.mark.parametrize("version", ["\u0661", "1_0", "+1", " 1", "", "\u00b9"])
+    def test_version_accepts_ascii_digits_only(self, version):
+        s = status("secrets")
+        s["description"] = f"ops-check/{version} subject={SHA} direction=inbound"
+        assert cg.parse_verdict_description(s["description"]) is None
+
+    @pytest.mark.parametrize("key", ["Checks", "CHECKS", "checks ", " checks", "chEcks"])
+    def test_org_level_checks_key_in_any_spelling_is_refused(self, key):
+        from ops_engine.config_loader import ConfigSectionError
+
+        with pytest.raises(ConfigSectionError) as exc:
+            OpsEngineConfig.load({"orgs": {"Org": {key: {}, "repositories": {}}}})
+        assert exc.value.section == "checks"
+
+    def test_org_level_checks_error_names_the_section(self):
+        from ops_engine.config_loader import ConfigSectionError
+
+        with pytest.raises(ConfigSectionError) as exc:
+            OpsEngineConfig.load({"orgs": {"Org": {"checks": None}}})
+        assert exc.value.section == "checks"
+
+
 class TestConfigHardening:
     def test_blank_required_check_is_refused(self):
         for bad in ("", "  "):
