@@ -865,13 +865,18 @@ The release workflow closes the race itself, in the `Create Release` step of
 
 1. **Push first.** Before the engine publishes, the canonical tag object is
    fetched from the canonical forge (the checkout stores an annotated tag as a
-   lightweight ref) and pushed onto the mirror with `git push <remote>
-   <object>:refs/tags/<tag>`, without force — the same object the mirror
-   workflow pushes. The API's `create_release` then finds the tag already
+   lightweight ref) and pushed onto the mirror under a lease, never with
+   `--force` — the same object the mirror workflow pushes. The API's `create_release` then finds the tag already
    present and uses its real target; it never gets the chance to invent one.
-   An existing mirror tag is never moved: if the mirror already holds the same
-   object the step continues, otherwise it exits non-zero and prints one
-   `mirror-refused ref=… dest=… sha=… mirror=… reason=tag-exists` line.
+   The tag follows the rule of `push_canonical_tag`: an absent mirror tag is
+   created, a mirror tag on the same commit is replaced under
+   `--force-with-lease` on the object read (a lightweight copy by the annotated
+   object), and a mirror tag on another commit is never moved. The step also
+   refuses, before any push, when the fetch of the tag fails or when the tag no
+   longer resolves to the commit that triggered the run. Every refusal exits
+   non-zero and prints one `mirror-refused ref=… dest=… sha=… mirror=…
+   reason=tag-exists|tag-fetch-failed|tag-source-moved|destination-unreadable`
+   line.
 2. **Verify after.** Once publication completes, the tag is peeled to its commit
    on *both* forges — `git rev-parse refs/tags/<tag>^{}` on the canonical side,
    and `git ls-remote <mirror> refs/tags/<tag>` plus `refs/tags/<tag>^{}` on the

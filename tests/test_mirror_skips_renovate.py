@@ -97,7 +97,13 @@ def _has_ref(bare: Path, ref: str) -> bool:
 
 
 def _run_mirror(work: Path, ref: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GITHUB_REF": ref, "GH_MIRROR_TOKEN": "test-token"}
+    sha = _git("rev-parse", ref + "^{commit}", cwd=work)
+    env = {
+        **os.environ,
+        "GITHUB_REF": ref,
+        "GITHUB_SHA": sha,
+        "GH_MIRROR_TOKEN": "test-token",
+    }
     return subprocess.run(
         ["bash", "-eo", "pipefail", "-c", _mirror_run_script()],
         cwd=work,

@@ -326,7 +326,7 @@ def test_rel020_publishes_from_peeled_canonical_tag_object_never_the_api():
     tag at the mirror's default-branch head). This is the mechanism, asserted on
     the rendered run block, not on a comment that claims it."""
     block = _publish_block()
-    assert '"git", "push", remote, "%s:%s" % (source, ref)' in block
+    assert '"--force-with-lease=%s:%s" % (ref, held_obj)' in block
     assert '"--force"' not in block
     # The push is invoked before the publish in main(); the verify after.
     publish_idx = block.index("publish_release(")
@@ -370,10 +370,11 @@ def test_rel020_mirror_tag_verify_refuses_by_name_when_targets_differ():
     assert commit_b in r.stderr
 
 
-def _run_push(tmp: Path, mirror_tag: str):
+def _run_push(tmp: Path, mirror_tag: str, github_sha=None, drop_source_tag=False):
     """Run the extracted ``_push_mirror_tag`` from a checkout whose annotated tag
     was degraded to a lightweight ref, against a local bare mirror that holds
-    ``mirror_tag``: nothing ("absent"), another object or the canonical one."""
+    ``mirror_tag``: nothing ("absent"), a tag on another commit ("other"), a
+    lightweight tag on the same commit ("lightweight") or the canonical one."""
     canonical = tmp / "canonical"
     _git_init_repo(canonical)
     older = _commit(canonical, "older content")
@@ -383,11 +384,15 @@ def _run_push(tmp: Path, mirror_tag: str):
     mirror = _bare_repo(tmp / "mirror.git")
     if mirror_tag == "other":
         _git(canonical, "push", str(mirror), f"{older}:refs/tags/vtest")
+    elif mirror_tag == "lightweight":
+        _git(canonical, "push", str(mirror), f"{release}:refs/tags/vtest")
     elif mirror_tag == "canonical":
         _git(canonical, "push", str(mirror), "refs/tags/vtest")
     work = tmp / "work"
     subprocess.run(["git", "clone", "-q", str(canonical), str(work)], check=True)
     _git(work, "update-ref", "refs/tags/vtest", release)
+    if drop_source_tag:
+        _git(canonical, "tag", "-d", "vtest")
     driver = (
         "import base64, os, subprocess, sys\n"
         + _extract_toplevel_def("_mirror_credential_env")
@@ -399,20 +404,28 @@ def _run_push(tmp: Path, mirror_tag: str):
         cwd=work,
         capture_output=True,
         text=True,
-        env={**os.environ, "GH_MIRROR_TOKEN": "test-dummy-token"},
+        env={
+            **os.environ,
+            "GH_MIRROR_TOKEN": "test-dummy-token",
+            "GITHUB_SHA": github_sha or release,
+        },
     )
-    held = _git(mirror, "rev-parse", "refs/tags/vtest").strip()
+    held = subprocess.run(
+        ["git", "-C", str(mirror), "rev-parse", "--verify", "-q", "refs/tags/vtest"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     return result, held, older, tag_object
 
 
-@pytest.mark.parametrize("mirror_tag", ["absent", "canonical"])
+@pytest.mark.parametrize("mirror_tag", ["absent", "canonical", "lightweight"])
 def test_mirror_tag_push_sends_the_canonical_tag_object(tmp_path, mirror_tag):
     result, held, _older, tag_object = _run_push(tmp_path, mirror_tag)
     assert result.returncode == 0, result.stderr
     assert held == tag_object
 
 
-def test_mirror_tag_push_never_moves_an_existing_tag(tmp_path):
+def test_mirror_tag_push_never_moves_a_tag_to_another_commit(tmp_path):
     result, held, older, tag_object = _run_push(tmp_path, "other")
     assert result.returncode != 0
     assert held == older
@@ -420,6 +433,21 @@ def test_mirror_tag_push_never_moves_an_existing_tag(tmp_path):
     assert len(refusals) == 1
     for part in ("ref=refs/tags/vtest", older, tag_object, "reason=tag-exists"):
         assert part in refusals[0]
+
+
+def test_mirror_tag_push_refuses_a_tag_that_is_not_the_triggering_commit(tmp_path):
+    result, held, older, _tag_object = _run_push(tmp_path, "absent", github_sha="1" * 40)
+    assert result.returncode != 0
+    assert held == ""
+    assert "reason=tag-source-moved" in result.stderr
+
+
+def test_mirror_tag_push_names_a_failed_tag_fetch(tmp_path):
+    result, held, _older, _tag_object = _run_push(tmp_path, "absent", drop_source_tag=True)
+    assert result.returncode != 0
+    assert held == ""
+    refusals = [l for l in result.stderr.splitlines() if "mirror-refused" in l]
+    assert len(refusals) == 1 and "reason=tag-fetch-failed" in refusals[0]
 
 
 def test_rel020_run_block_is_sound_as_the_runner_renders_it():
