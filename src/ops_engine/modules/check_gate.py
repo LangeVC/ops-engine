@@ -149,7 +149,8 @@ def parse_verdict_description(description: Any) -> Optional[dict[str, Any]]:
         return None
     try:
         version_text = parts[0][len(_MARKER):]
-        if len(version_text) > _MAX_COUNT_DIGITS:
+        if (not version_text.isascii() or not version_text.isdigit()
+                or len(version_text) > _MAX_COUNT_DIGITS):
             return None
         version = int(version_text)
     except ValueError:
@@ -184,6 +185,8 @@ def parse_verdict_description(description: Any) -> Optional[dict[str, Any]]:
 
 def _read_status(raw: Mapping[str, Any]) -> tuple[str, _Verdict]:
     state = raw.get("state", raw.get("status"))
+    if not isinstance(state, str):
+        state = None
     known = state in _STATE_RESULT or state == "pending"
     parsed = parse_verdict_description(raw.get("description"))
     stamp: Optional[datetime] = _MIN_STAMP
@@ -191,7 +194,7 @@ def _read_status(raw: Mapping[str, Any]) -> tuple[str, _Verdict]:
         if key in raw and raw[key] is not None:
             try:
                 stamp = parse_timestamp(raw[key])
-            except (ValueError, AttributeError, TypeError):
+            except (ValueError, AttributeError, TypeError, OverflowError):
                 stamp = None
             break
     readable = (
@@ -208,7 +211,7 @@ def _read_status(raw: Mapping[str, Any]) -> tuple[str, _Verdict]:
     parsed = parsed or {}
     return str(raw.get("context") or ""), _Verdict(
         readable=readable,
-        result=_STATE_RESULT.get(state) if isinstance(state, str) else None,
+        result=_STATE_RESULT.get(state),
         subject=parsed.get("subject"),
         direction=parsed.get("direction"),
         rules=parsed.get("rules"),
@@ -302,9 +305,23 @@ def evaluate_gate(
     if section is None:
         return GateDecision(True, "off", direction, subject)
 
+    # Anything that is not a list of mappings is a malformed answer from the
+    # forge: it blocks (every required check unreadable) instead of raising.
+    try:
+        items = list(statuses)
+    except TypeError:
+        items = [None]
+    malformed = not all(isinstance(raw, Mapping) for raw in items)
+    if malformed:
+        outcomes = tuple(CheckOutcome(n, False, "unreadable") for n in section.required)
+        return GateDecision(
+            allowed=not (outcomes and section.mode == "enforce"),
+            mode=section.mode, direction=direction, subject=subject, outcomes=outcomes,
+        )
+
     identity = checks.identity
     by_check: dict[str, tuple[list[_Verdict], list[_Verdict]]] = {}
-    for raw in statuses:
+    for raw in items:
         context, verdict = _read_status(raw)
         mine, foreign = by_check.setdefault(context, ([], []))
         (mine if verdict.login == identity else foreign).append(verdict)

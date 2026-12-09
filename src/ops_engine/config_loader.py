@@ -1188,10 +1188,13 @@ class OrgConfig(BaseModel):
     @classmethod
     def _checks_are_repository_level(cls, data: Any) -> Any:
         """SR-011: ``checks`` has no org default; refuse it rather than drop it."""
-        if isinstance(data, dict) and "checks" in data:
-            raise ValueError(
-                "'checks' is a repository-level section; an org-level 'checks' "
-                "block would be ignored, so it is refused"
+        if isinstance(data, dict) and any(
+            isinstance(k, str) and k.strip().lower() == "checks" for k in data
+        ):
+            raise ConfigSectionError(
+                "checks",
+                detail="'checks' is a repository-level section; an org-level "
+                "block would be ignored, so it is refused",
             )
         return data
 
