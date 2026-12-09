@@ -348,6 +348,41 @@ def resolve_destinations(
     return layer2.resolve_destinations()
 
 
+def _strictest_visibility(destinations: Sequence[Destination]) -> list[Destination]:
+    """Give every declaration of one repository its strictest visibility (SR-001).
+
+    Declarations are the same repository when forge and ``owner/name`` match,
+    ignoring case and a ``.git`` suffix. An undeclared visibility (refused)
+    beats ``public`` (gated), which beats ``private``; all roles count. Without
+    this, a second ``private`` entry would push past the public gate.
+    """
+
+    def key(dest: Destination) -> tuple[str, str]:
+        name = dest.repo.strip().strip("/").lower().removesuffix(".git")
+        return dest.forge.strip().lower(), name
+
+    def rank(visibility: str) -> int:
+        return {"private": 0, "public": 1}.get(visibility, 2)
+
+    strictest: dict[tuple[str, str], str] = {}
+    for dest in destinations:
+        held = strictest.get(key(dest))
+        if held is None or rank(dest.visibility) > rank(held):
+            strictest[key(dest)] = dest.visibility
+    result: list[Destination] = []
+    for dest in destinations:
+        visibility = strictest[key(dest)]
+        if visibility != dest.visibility:
+            if dest.role == "mirror":
+                logger.warning(
+                    f"{dest.forge}:{dest.repo} is declared more than once; "
+                    f"using visibility {visibility!r}, not {dest.visibility!r}"
+                )
+            dest = dest.model_copy(update={"visibility": visibility})
+        result.append(dest)
+    return result
+
+
 def mirror_push_destinations(repo_config: Any) -> list[Destination]:
     """Which destinations a push event mirrors, by the ONE rule (OF-049).
 
@@ -361,6 +396,8 @@ def mirror_push_destinations(repo_config: Any) -> list[Destination]:
       ``enabled`` is disabled (the field's default);
     * destinations come from :meth:`RepoConfig.resolve_destinations`, so the
       deprecated ``mirror`` aliases count too;
+    * a repository declared more than once (same forge and name) is private
+      only if EVERY declaration says so, whatever its role;
     * a public destination and an undeclared visibility are never returned:
       public destinations keep the repository's own mirror workflow, and an
       undeclared visibility is refused fail-closed by :meth:`MirrorHandler.push_event`
@@ -375,7 +412,7 @@ def mirror_push_destinations(repo_config: Any) -> list[Destination]:
         return []
     return [
         dest
-        for dest in repo_config.resolve_destinations()
+        for dest in _strictest_visibility(repo_config.resolve_destinations())
         if dest.role == "mirror" and dest.visibility == "private"
     ]
 
@@ -661,6 +698,8 @@ class MirrorHandler:
         path, is still refused (P36-001). Empty by default.
         Destinations that are not ``"public"`` are mirrored without any gate. A
         destination whose visibility is neither public nor private is refused.
+        A repository listed more than once is judged by its strictest entry, in
+        any role (SR-001).
         """
         lines: list[str] = []
         raw = event.get("raw", {}) or {}
@@ -681,6 +720,7 @@ class MirrorHandler:
         if set(sha) == {"0"}:  # ref deletion: there is nothing to push
             return lines
 
+        destinations = _strictest_visibility(destinations)
         run = runner or _run_git
         refspec = f"{sha}:{ref}"
         before = raw.get("before")
@@ -816,7 +856,8 @@ class MirrorHandler:
         audited as ``mirror-refused`` naming each offence as ``commit:path@blob``,
         and the remaining refs are pushed to that destination as explicit
         refspecs. An unreadable history refuses (fail closed). Destinations that
-        are not ``"public"`` still receive every ref.
+        are not ``"public"`` still receive every ref. A repository listed more
+        than once is judged by its strictest entry, in any role (SR-001).
 
         ``visibility_exceptions`` are ``(path, blob)`` pairs excusing exactly
         that content — the same rule as :meth:`push_event` (P36-001).
@@ -833,6 +874,7 @@ class MirrorHandler:
         ``mirror-state-failed``.
         """
         lines: list[str] = []
+        destinations = _strictest_visibility(destinations)
         run = runner or _run_git
         globs = tuple(candidate_globs) if candidate_globs is not None else ()
         excused = frozenset(visibility_exceptions or ())
