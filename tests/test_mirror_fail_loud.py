@@ -163,17 +163,6 @@ def test_ahead_mirror_keeps_its_commits_by_default():
     assert rep.ahead and not rep.behind and not rep.green
 
 
-def test_ahead_mirror_is_overwritten_only_with_the_explicit_option():
-    assert Destination(forge="github", repo="o/r").overwrite_ahead is False
-    mirror = _Forge({"main": MSHA})
-    runner = _SyncRunner(mirror, ahead=True)
-    dest = _dest().model_copy(update={"overwrite_ahead": True})
-    rep, _audit = _cycle(runner, mirror, dest)
-    assert mirror.branches["main"] == CSHA
-    assert len(runner.pushes()) == 1
-    assert rep.green
-
-
 def test_diverged_mirror_keeps_its_commits():
     mirror = _Forge({"main": MSHA})
     runner = _SyncRunner(mirror, ahead=False)
@@ -216,11 +205,3 @@ def test_direct_sync_state_keeps_an_ahead_mirror_by_default():
     assert all("refs/heads/main:refs/heads/main" not in a and "refs/heads/*:refs/heads/*" not in a
                for a in runner.pushes())
     assert any(l.startswith("mirror-ahead-kept ref=refs/heads/main") for l in audit)
-
-
-def test_direct_sync_state_overwrites_an_ahead_mirror_with_the_option():
-    mirror = _Forge({"main": MSHA})
-    runner = _SyncRunner(mirror, ahead=True)
-    dest = _dest().model_copy(update={"overwrite_ahead": True})
-    _direct_sync(runner, dest)
-    assert mirror.branches["main"] == CSHA

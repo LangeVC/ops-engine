@@ -8,10 +8,11 @@ moved. Every refused ref is audited once, naming ref, destination and both SHAs.
 
 import asyncio
 import subprocess
+import warnings
 
 import pytest
 
-from ops_engine.config_loader import Destination
+from ops_engine.config_loader import Destination, RepoConfig
 from ops_engine.modules import mirror as mirror_module
 from ops_engine.modules.mirror import MirrorHandler
 
@@ -290,27 +291,26 @@ def test_the_destination_is_read_with_the_push_credential(monkeypatch):
     assert seen == [("ls-remote", True), ("push", True)]
 
 
-# -- the explicit opt-out stays narrow ----------------------------------------
+# -- overwrite_ahead is removed: no configuration rewinds a destination --------
 
 
-def test_overwrite_ahead_does_not_open_a_diverged_branch_or_a_tag(world):
+def test_a_config_with_overwrite_ahead_loads_warns_and_rewinds_nothing(world):
     world.commit("a")
-    world.git("tag", "v1")
     world.seed()
-    world.seed("refs/tags/v1:refs/tags/v1")
-    held_tag = world.tip("refs/tags/v1")
     foreign = world.foreign_commit()
-    world.commit("b")
-    world.git("tag", "-f", "v1")
-    audit = world.sync(overwrite_ahead=True)
+    with pytest.warns(FutureWarning, match="overwrite_ahead"):
+        audit = world.sync(overwrite_ahead=True)
     assert world.tip() == foreign
-    assert world.tip("refs/tags/v1") == held_tag
-    assert len(_refusals(audit)) == 2
+    assert len(_refusals(audit)) == 1
 
 
-def test_overwrite_ahead_still_rewinds_a_branch_that_is_strictly_ahead(world):
-    base = world.commit("a")
-    world.seed()
-    world.foreign_commit()
-    audit = world.sync(overwrite_ahead=True)
-    assert world.tip() == base and not _refusals(audit)
+def test_the_removed_key_is_not_a_field_and_only_its_presence_warns():
+    with pytest.warns(FutureWarning, match="overwrite_ahead"):
+        config = RepoConfig.model_validate(
+            {"destinations": [{"repo": "o/r", "visibility": "private", "overwrite_ahead": True}]}
+        )
+    assert "overwrite_ahead" not in Destination.model_fields
+    assert not hasattr(config.destinations[0], "overwrite_ahead")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        Destination(repo="o/r")

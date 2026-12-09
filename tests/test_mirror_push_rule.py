@@ -86,6 +86,30 @@ def test_mirror_enabled_true_pushes_the_private_destination():
     assert mirror_push_destinations(cfg) == [_private()]
 
 
+def _alias(visibility="private", enabled=True):
+    return RepoConfig(
+        mirror=MirrorConfig(enabled=enabled, github="LangeVC/alias", visibility=visibility),
+        visibility_candidate_globs=["docs/**"],
+    )
+
+
+def test_deprecated_mirror_alias_is_resolved_like_a_destination():
+    assert [(d.forge, d.repo) for d in mirror_push_destinations(_alias())] == [
+        ("github", "LangeVC/alias")
+    ]
+
+
+def test_deprecated_alias_obeys_visibility_and_enabled():
+    assert mirror_push_destinations(_alias(visibility="public")) == []
+    assert mirror_push_destinations(_alias(enabled=False)) == []
+
+
+def test_push_reaches_a_destination_declared_by_the_deprecated_alias():
+    runner, audit = Runner(), []
+    _run(_alias(), _event(), runner, audit)
+    assert [argv[2] for argv, _ in _pushes(runner)] == ["https://github.com/LangeVC/alias.git"]
+
+
 def test_empty_configuration_means_nothing_to_sync():
     assert mirror_push_destinations(RepoConfig()) == []
 

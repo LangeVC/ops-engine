@@ -272,3 +272,89 @@ def test_the_lightweight_mirror_tag_peels_to_the_same_commit_so_a_peel_only_chec
     assert git("cat-file", "-t", f"refs/tags/{TAG}", cwd=world["mirror"]) == "commit"
     assert mirror_peel == canonical_peel  # a peel-only comparison would accept this
     assert mirror_obj != canonical_obj  # only the object comparison refuses it
+
+
+# --- SR-001: an existing mirror tag is never moved ---------------------------
+
+
+def _other_commit(world):
+    work = world["work"]
+    git("commit", "-q", "--allow-empty", "-m", "two", cwd=work)
+    return git("rev-parse", "HEAD", cwd=work)
+
+
+def _mirror_tag(world):
+    return git("rev-parse", f"refs/tags/{TAG}", cwd=world["mirror"])
+
+
+@pytest.mark.parametrize("held_annotated", [False, True], ids=["lightweight", "annotated"])
+def test_a_mirror_tag_on_another_commit_is_refused_and_stays(world, held_annotated):
+    _publish_canonical(world, annotated=True)
+    canonical_obj = git("rev-parse", f"refs/tags/{TAG}", cwd=world["canonical"])
+    other = _other_commit(world)
+    args = ["-a", "-m", "foreign"] if held_annotated else []
+    git("tag", *args, "held", other, cwd=world["work"])
+    git("push", "-q", world["mirror"], f"refs/tags/held:refs/tags/{TAG}", cwd=world["work"])
+    held = _mirror_tag(world)
+
+    with pytest.raises(MirrorTagIdentityError) as err:
+        _push(world)
+
+    assert _mirror_tag(world) == held
+    message = str(err.value)
+    assert message.startswith("MirrorTagExistsError")
+    assert TAG in message and held in message and canonical_obj in message
+
+
+@pytest.mark.parametrize("present_before", [False, True], ids=["absent", "same-commit"])
+def test_a_mirror_tag_that_changes_before_the_push_is_not_moved(world, present_before):
+    _publish_canonical(world, annotated=True)
+    other = _other_commit(world)
+    if present_before:  # replaceable when read, not when pushed
+        git("push", "-q", world["mirror"], f"{world['commit']}:refs/tags/{TAG}", cwd=world["work"])
+
+    async def racing(argv, cwd):
+        if argv[:2] == ["git", "push"]:
+            git("push", "-q", "--force", world["mirror"], f"{other}:refs/tags/{TAG}", cwd=world["work"])
+        return await tag_identity._run_git(argv, cwd)
+
+    with pytest.raises(tag_identity.MirrorPushError):
+        _push(world, runner=racing)
+    assert _mirror_tag(world) == other
+
+
+def test_an_unreadable_mirror_is_refused_before_the_push(world):
+    _publish_canonical(world, annotated=True)
+    pushed = []
+
+    async def runner(argv, cwd):
+        if argv[1] == "push":
+            pushed.append(argv)
+        if argv[1] == "ls-remote" and argv[2] == world["mirror"]:
+            return 128, ""
+        return await tag_identity._run_git(argv, cwd)
+
+    with pytest.raises(tag_identity.MirrorPushError):
+        _push(world, runner=runner)
+    assert pushed == []
+
+
+def test_every_mirror_call_carries_the_mirror_credential():
+    canon = "https://forge.example.invalid/org/repo.git"
+    mirror = "https://mirror.example.invalid/o/r.git"
+    obj = "a" * 40
+    seen = []
+
+    async def runner(argv, cwd, env=None):
+        if mirror in argv:
+            seen.append((argv[1], bool(env)))
+        if argv[1] == "ls-remote":
+            pushed = any(verb == "push" for verb, _ in seen)
+            rows = f"{obj}\trefs/tags/{TAG}\n"
+            return 0, rows if argv[2] == canon or pushed else ""
+        return 0, obj if argv[1] == "rev-parse" else ""
+
+    asyncio.run(
+        push_canonical_tag("/w", TAG, canon, TOKEN, mirror, runner, mirror_token="m-token")
+    )
+    assert seen == [("ls-remote", True), ("push", True), ("ls-remote", True)]
