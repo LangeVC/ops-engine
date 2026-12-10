@@ -304,9 +304,21 @@ class ForgejoAdapter(ForgeAdapter):
     ) -> bool:
         # Forgejo answers 409 when a release row for the tag exists, in any
         # state (CreateRelease: ErrReleaseAlreadyExist / existing non-tag row).
-        return (
-            isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409
-        )
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return False
+        status = exc.response.status_code
+        if status == 409:
+            return True
+        # Two creators racing on one tag: Forgejo answers the loser 500 instead
+        # of 409 (measured 2026-12-10, release-e2e ``concurrent``). A server
+        # error is a duplicate only when a lookup now shows the release; a
+        # lookup error or an empty answer leaves it a failure.
+        if status >= 500:
+            try:
+                return await self.release_exists(repo_full_name, tag_name)
+            except Exception:  # noqa: BLE001 (the original error stays the story)
+                return False
+        return False
 
     async def create_pull_request(
         self, repo_full_name: str, title: str, body: str,

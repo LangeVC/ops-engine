@@ -171,6 +171,35 @@ async def test_github_bare_422_is_checked_before_it_is_called_a_duplicate(tmp_pa
     assert report.failed and not report.skipped
 
 
+# --- OE-103: the loser of a create race on Forgejo gets 500, not 409 ---------
+
+
+@pytest.mark.asyncio
+async def test_forgejo_create_500_is_a_duplicate_when_a_lookup_shows_the_release(tmp_path):
+    # Measured 2026-12-10 (release-e2e ``concurrent``): two creators for one tag,
+    # the loser got 500. RED at origin/main 186646a: the 500 is no duplicate, so
+    # the destination fails without ever judging the release that exists.
+    dest = FakeDestination(500, {"message": "Internal Server Error"},
+                           listed=[{"tag_name": TAG, "id": 741, "draft": False}])
+    adapter = _forgejo(dest)
+    exc = httpx.HTTPStatusError(
+        "500", request=httpx.Request("POST", "https://forge.invalid"),
+        response=httpx.Response(500),
+    )
+    assert await adapter.release_conflict(exc, REPO, TAG) is True
+    report, audit = await _publish("forgejo", adapter, tmp_path)
+    # The existing release is judged like any duplicate; this one is empty, so
+    # the verdict names it instead of a bare server error.
+    assert any("existing_release_id=741" in line for line in audit + [str(report)]), (audit, report)
+
+
+@pytest.mark.asyncio
+async def test_forgejo_create_500_stays_a_failure_when_no_release_exists(tmp_path):
+    dest = FakeDestination(500, {"message": "Internal Server Error"})
+    report, _ = await _publish("forgejo", _forgejo(dest), tmp_path)
+    assert report.failed and not report.skipped
+
+
 # --- the check itself: any state, found by listing when by-tag says 404 ------
 
 
