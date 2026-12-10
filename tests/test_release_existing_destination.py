@@ -69,7 +69,8 @@ class FakeDestination:
     endpoint serves ``listed`` (releases of any state)."""
 
     def __init__(self, create_status: int, create_body: dict | None = None,
-                 listed: list[dict] | None = None):
+                 listed: list[dict] | None = None, hidden_until_create: bool = False):
+        self.hidden_until_create = hidden_until_create
         self.create_status = create_status
         self.create_body = create_body if create_body is not None else {"message": "x"}
         self.listed = listed or []
@@ -82,7 +83,8 @@ class FakeDestination:
             return httpx.Response(404, json={"message": "Not Found"})
         if request.method == "GET" and path.endswith("/releases"):
             page = request.url.params.get("page", "1")
-            return httpx.Response(200, json=self.listed if page == "1" else [])
+            hidden = self.hidden_until_create and self.creates() == 0
+            return httpx.Response(200, json=self.listed if page == "1" and not hidden else [])
         if request.method == "POST" and path.endswith("/releases"):
             return httpx.Response(self.create_status, json=self.create_body)
         return httpx.Response(500, json={"message": f"unexpected {request.method} {path}"})
@@ -177,20 +179,25 @@ async def test_github_bare_422_is_checked_before_it_is_called_a_duplicate(tmp_pa
 @pytest.mark.asyncio
 async def test_forgejo_create_500_is_a_duplicate_when_a_lookup_shows_the_release(tmp_path):
     # Measured 2026-12-10 (release-e2e ``concurrent``): two creators for one tag,
-    # the loser got 500. RED at origin/main 186646a: the 500 is no duplicate, so
-    # the destination fails without ever judging the release that exists.
+    # the loser got 500. The release becomes visible only after the create call,
+    # as in the race, so the pre-flight check cannot see it. RED at origin/main
+    # 9501fe8: the 500 is no duplicate, the audit carries no ``http=500`` detail.
     dest = FakeDestination(500, {"message": "Internal Server Error"},
-                           listed=[{"tag_name": TAG, "id": 741, "draft": False}])
+                           listed=[{"tag_name": TAG, "id": 741, "draft": False}],
+                           hidden_until_create=True)
     adapter = _forgejo(dest)
     exc = httpx.HTTPStatusError(
         "500", request=httpx.Request("POST", "https://forge.invalid"),
         response=httpx.Response(500),
     )
+    # The adapter answers from a lookup, so ask it after the create happened.
+    report, audit = await _publish("forgejo", adapter, tmp_path, skip_existing=False)
+    assert dest.creates() == 1
+    # The absorbed 500 is judged like any duplicate: this release is empty, so it
+    # is incomplete (never skipped, never green), and the line names the 500.
+    assert not report.skipped and report.failed
+    assert any("http=500 existing_release_id=741" in line for line in audit), audit
     assert await adapter.release_conflict(exc, REPO, TAG) is True
-    report, audit = await _publish("forgejo", adapter, tmp_path)
-    # The existing release is judged like any duplicate; this one is empty, so
-    # the verdict names it instead of a bare server error.
-    assert any("existing_release_id=741" in line for line in audit + [str(report)]), (audit, report)
 
 
 @pytest.mark.asyncio
