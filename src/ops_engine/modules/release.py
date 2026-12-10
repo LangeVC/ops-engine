@@ -1058,10 +1058,13 @@ async def _conflict_detail(
     destination: Destination,
     tag_name: str,
     exc: Exception,
+    *,
+    confirmed: bool = False,
 ) -> str:
     """Name the HTTP status and the destination's existing release id.
 
-    Only for a destination that answered 409 or 422: ``http=<status>
+    Only for a destination that answered 409 or 422 (or, ``confirmed`` by the
+    adapter after a lookup showed the release, a Forgejo tag-race 5xx): ``http=<status>
     existing_release_id=<id>``. The id comes from a lookup that must not hide
     the original failure, so a lookup error or a missing release gives
     ``existing_release_id=unknown``. Any other failure has no detail.
@@ -1069,7 +1072,7 @@ async def _conflict_detail(
     if not isinstance(exc, httpx.HTTPStatusError):
         return ""
     status = exc.response.status_code
-    if status not in (409, 422):
+    if status not in (409, 422) and not confirmed:
         return ""
     release_id: object = "unknown"
     try:
@@ -1947,7 +1950,9 @@ async def _publish_to_destination(
         if await adapter.release_conflict(exc, destination.repo, tag_name) is True:
             # The duplicate answer names its status; the release id comes from
             # the same lookup ``_conflict_detail`` runs for any 409/422.
-            return await _conflict_detail(adapter, destination, tag_name, exc)
+            return await _conflict_detail(
+                adapter, destination, tag_name, exc, confirmed=True
+            )
         raise
     release_id = created["id"]
     for asset_name, data in artifacts:
