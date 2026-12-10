@@ -1,18 +1,12 @@
 {
- "candidate_sha": "bb55965ff7b4938555e13dfb8aa0311e7cc9bd41",
- "result": "green",
+ "candidate_sha": "9501fe8a3b8f5ebd231a375d0ebe9de4280ac935",
+ "result": "red",
  "runs": [
   {
    "name": "run1",
-   "ok": true
-  },
-  {
-   "name": "run2",
-   "ok": true
-  },
-  {
-   "name": "run3",
-   "ok": true
+   "ok": false,
+   "failed": "concurrent",
+   "names": "attach failed: forgejo:langevc/release-e2e; forgejo: missing asset 'release-e2e-0.1.3.zip'; forgejo: missing asset 'release_e2e-0.1.3-py3-none-any.whl'"
   },
   {
    "name": "layover-first",
@@ -24,7 +18,8 @@
   },
   {
    "name": "concurrent",
-   "ok": true
+   "ok": false,
+   "names": "Forgejo answered 500 Internal Server Error on creating the release for v0.1.3 (partial publication: github published, forgejo failed)"
   },
   {
    "name": "webhook-redelivery",
@@ -39,17 +34,27 @@
    "ok": true
   },
   {
+   "name": "run2",
+   "ok": null,
+   "not_run": true
+  },
+  {
+   "name": "run3",
+   "ok": null,
+   "not_run": true
+  },
+  {
    "name": "declared-template",
-   "ok": true
+   "ok": null,
+   "not_run": true
   },
   {
    "name": "negative-control",
-   "ok": false,
-   "expected": "red",
-   "names": "forgejo: missing asset 'release-e2e-0.1.1.zip'; github: missing asset 'release-e2e-0.1.1.zip'"
+   "ok": null,
+   "not_run": true
   }
  ],
- "engine": "ops-engine 3.8.2 wheel built from bb55965 (sha256 3bca308a6e0eb54d2ac11007ff4296f05eecfa9323931d262952186eafa733cd)",
- "harness": "release-e2e main a46effa; every GitHub 'Release (GitHub)' run of the passes executed on a46effa; runs 1 to 3 each with the six REA-021 orderings and the real run gate (GitHub runs 48101730146, 48102186589, 48102611721), declared-template alone, negative control removing a published asset. Not repeated: the real GitHub run on an older wheel. One non-gated GitHub run (48101902434, layover-first of run 2) failed with a 404 reading back the release; the likely cause is the harness cleanup deleting it while the workflow still verified (not proven). A leftover v0.1.7 release of the declared-template run was removed afterwards.",
- "produced_at": "2026-12-08T16:10:00Z"
+ "engine": "ops-engine 3.8.3 wheel built from 9501fe8 (sha256 4fb66c775ddf74aa0c5547a738682fc8d1689d7876fa0ccbfb332a527c3d63f2)",
+ "harness": "release-e2e branch ops/SR-003-e2e-383 b784aad (vendored 3.8.3 wheel, not merged into main; GitHub main stayed a46effa). Run 1 only, GitHub run gate run 48451883598 success on v0.1.6. Stopped at the first red, no retry: runs 2, 3, declared-template and negative control were not executed. Caveat: the GitHub 'Release (GitHub)' runs for workflow-first (v0.1.2, 48451758619) and softprops-precreated (v0.1.5, 48451857097) executed on a46effa, i.e. with the 3.8.2 wheel, so those two passes are not evidence for 3.8.3; the vendor PR (release-e2e#17) must be merged before a valid rerun.",
+ "produced_at": "2026-12-10T01:54:00Z"
 }
