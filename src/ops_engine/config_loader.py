@@ -881,6 +881,148 @@ class ChecksConfig(BaseModel):
         return self
 
 
+_SOURCE_KINDS = ("branches", "pull_requests")
+_HEX40 = frozenset("0123456789abcdef")
+# Forges a source may live on: those with a default host. forgejo has none and a
+# source carries no ``host`` key, so it is refused (it is also the canonical forge).
+_SOURCE_FORGES = tuple(DEFAULT_FORGE_HOSTS)
+_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+\Z")
+_BRANCH_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?\[\\]")
+
+
+def source_endpoint_key(forge: str, repo: str) -> tuple[str, str, str]:
+    """(forge, host, owner/name) lower-cased: the key shared with destinations."""
+    f = forge.strip().lower()
+    return (f, DEFAULT_FORGE_HOSTS.get(f, ""), repo.strip().lower())
+
+
+def _check_branch_pattern(name: str) -> str:
+    """One branch pattern: git check-ref-format rules plus a restricted glob.
+
+    The single glob dialect is ``*``: it matches any run of characters within one
+    path segment and never crosses ``/``. ``**``, a bare ``*`` and ``?``/``[``
+    are refused.
+    """
+    n = name
+    if not n or n != n.strip():
+        raise ValueError("branch entries must be non-empty names without padding")
+    if n.startswith(("-", "/", "refs/")) or n.endswith(("/", ".", ".lock")):
+        raise ValueError(f"branch {name!r} is not a plain branch name")
+    if _BRANCH_FORBIDDEN.search(n) or ".." in n or "//" in n or "@{" in n or n == "@":
+        raise ValueError(f"branch {name!r} violates git ref-name rules")
+    if any(seg.startswith(".") or seg.endswith(".lock") for seg in n.split("/")):
+        raise ValueError(f"branch {name!r} violates git ref-name rules")
+    if "**" in n:
+        raise ValueError(f"branch {name!r}: '**' is not supported; '*' stays in one segment")
+    if n == "HEAD":
+        raise ValueError("branch 'HEAD' is refused (git check-ref-format --branch)")
+    if n == "*":
+        raise ValueError("a bare '*' branch pattern is refused; name the branches")
+    return n
+
+
+def branch_matches(pattern: str, branch: str) -> bool:
+    """Match ``branch`` against a source pattern; ``*`` never crosses ``/``."""
+    rx = "".join("[^/]*" if c == "*" else re.escape(c) for c in pattern)
+    return re.fullmatch(rx, branch) is not None
+
+
+class SourceDeclaration(BaseModel):
+    """SR-020: what one endpoint may contribute to this repository.
+
+    Canonical stays one forge per repository. An endpoint named here may in
+    addition be a *source* for named branches (``accepts: [branches]`` with a
+    non-empty ``branches`` list) or for pull requests (``pull_requests``).
+    Without a declaration nothing is ever imported.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    forge: str
+    repo: str
+    accepts: list[str]
+    branches: list[str] = Field(default_factory=list)
+
+    @field_validator("forge")
+    @classmethod
+    def _closed_forge(cls, value: str) -> str:
+        v = value.strip().lower() if isinstance(value, str) else ""
+        if v not in _SOURCE_FORGES:
+            raise ValueError(
+                f"forge {value!r} is not a source forge; use one of "
+                f"{list(_SOURCE_FORGES)} (forgejo has no default host and is canonical)"
+            )
+        return v
+
+    @field_validator("repo")
+    @classmethod
+    def _owner_name(cls, value: str) -> str:
+        parts = value.split("/") if isinstance(value, str) else []
+        if (
+            len(parts) != 2
+            or any(
+                not _REPO_PART.match(x)
+                or x in (".", "..")
+                or x.startswith(("-", "."))
+                or x.lower().endswith(".git")
+                for x in parts
+            )
+            or ".." in value
+        ):
+            raise ValueError(f"repo {value!r} must be exactly owner/name")
+        return value
+
+    @field_validator("accepts")
+    @classmethod
+    def _known_kinds(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("accepts must name at least one of branches, pull_requests")
+        unknown = [k for k in value if k not in _SOURCE_KINDS]
+        if unknown:
+            raise ValueError(
+                f"accepts has unknown kind(s) {unknown}; use {list(_SOURCE_KINDS)}"
+            )
+        return list(dict.fromkeys(value))
+
+    @field_validator("branches")
+    @classmethod
+    def _branch_names(cls, value: list[str]) -> list[str]:
+        out = [_check_branch_pattern(b) if isinstance(b, str) else _check_branch_pattern("") for b in value]
+        if len(set(out)) != len(out):
+            raise ValueError("branches must not repeat an entry")
+        return out
+
+    @model_validator(mode="after")
+    def _branches_match_accepts(self) -> "SourceDeclaration":
+        if "branches" in self.accepts and not self.branches:
+            raise ValueError("accepts 'branches' needs a non-empty branches list")
+        if "branches" not in self.accepts and self.branches:
+            raise ValueError("branches is set but accepts does not include 'branches'")
+        return self
+
+    @property
+    def endpoint(self) -> tuple[str, str, str]:
+        return source_endpoint_key(self.forge, self.repo)
+
+
+def import_is_noop(sha: Any, known_shas: Any) -> bool:
+    """SR-020: an already known SHA is never imported again.
+
+    Fails closed: anything that is not a 40-hex string is a no-op too, so an
+    unusable value is never imported. Comparison is case-insensitive.
+    ``known_shas=None`` is a caller error (it cannot tell "nothing known" from
+    "lookup failed") and raises ``TypeError``; pass an empty set for none.
+    """
+    if known_shas is None:
+        raise TypeError("known_shas must be a collection of SHAs (empty set for none)")
+    if not isinstance(sha, str):
+        return True
+    candidate = sha.strip().lower()
+    if len(candidate) != 40 or not set(candidate) <= _HEX40:
+        return True
+    return candidate in {str(k).strip().lower() for k in known_shas}
+
+
 # --- Aggregate Configs ---
 
 
@@ -898,6 +1040,17 @@ class RepoConfig(BaseModel):
     reconcile: Optional[ReconcileConfig] = None
     auto_merge: Optional[MergeConfig] = None
     checks: Optional[ChecksConfig] = None  # SR-011
+    # SR-020: additive; absent means nothing is ever imported.
+    sources: list[SourceDeclaration] = Field(default_factory=list)
+
+    @field_validator("sources")
+    @classmethod
+    def _sources_are_unique(cls, value: list[SourceDeclaration]) -> list[SourceDeclaration]:
+        keys = [v.endpoint for v in value]
+        if len(set(keys)) != len(keys):
+            raise ValueError("sources must not declare the same endpoint twice")
+        return value
+
     mirror: Optional[MirrorConfig] = None
     notifications: Optional[NotificationConfig] = None
     # v3.2 (DST-001): the canonical destination list. The forge is a value here,
@@ -1082,6 +1235,26 @@ class RepoConfig(BaseModel):
         """
         return tuple((e.path, e.blob) for e in self.visibility_exceptions)
 
+    def sources_accepting(self, kind: str) -> list[SourceDeclaration]:
+        """Declared sources that accept ``kind`` (``branches``/``pull_requests``)."""
+        return [s for s in self.sources if kind in s.accepts]
+
+    def looped_endpoints(self) -> list[tuple[str, str, str]]:
+        """Endpoints declared as both source and destination (SR-020).
+
+        Callers pair this with :func:`import_is_noop` so such an endpoint
+        cannot re-import its own pushes.
+        """
+        dest = {
+            (d.forge.strip().lower(), (d.host or DEFAULT_FORGE_HOSTS.get(d.forge.strip().lower(), "")).lower(), d.repo.strip().lower())
+            for d in self.resolve_destinations()
+        }
+        out: list[tuple[str, str, str]] = []
+        for s in self.sources:
+            if s.endpoint in dest and s.endpoint not in out:
+                out.append(s.endpoint)
+        return out
+
     def resolve_destinations(self) -> list[Destination]:
         """Resolve this repo's destinations into a :class:`Destination` list.
 
@@ -1152,6 +1325,13 @@ class RepoConfig(BaseModel):
                 _OPS_YAML_FILENAME,
                 detail="'checks' is set by the org config only, not by .ops.yaml",
             )
+        if "sources" in layer3.model_fields_set:
+            # SR-020: what may be imported into a repository is the operator's
+            # decision, never the repository's own.
+            raise OpsYamlError(
+                _OPS_YAML_FILENAME,
+                detail="'sources' is set by the org config only, not by .ops.yaml",
+            )
         overrides = {field: getattr(layer3, field) for field in layer3.model_fields_set}
         merged = self.model_copy(update=overrides, deep=True)
         # model_copy does not revalidate: a Layer 3 that sets the globs empty over
@@ -1194,6 +1374,14 @@ class OrgConfig(BaseModel):
             raise ConfigSectionError(
                 "checks",
                 detail="'checks' is a repository-level section; an org-level "
+                "block would be ignored, so it is refused",
+            )
+        if isinstance(data, dict) and any(
+            isinstance(k, str) and k.strip().lower() == "sources" for k in data
+        ):
+            raise ConfigSectionError(
+                "sources",
+                detail="'sources' is a repository-level section; an org-level "
                 "block would be ignored, so it is refused",
             )
         return data
@@ -1347,6 +1535,7 @@ class OpsEngineConfig(BaseModel):
             reconcile=repo_specific.reconcile or org_config.reconcile,
             auto_merge=repo_specific.auto_merge or org_config.auto_merge,
             checks=repo_specific.checks,  # SR-011, repo-specific only
+            sources=repo_specific.sources,  # SR-020, repo-specific only
             mirror=repo_specific.mirror,  # no org default (repo-specific only)
             notifications=repo_specific.notifications or org_config.notifications,
             destinations=repo_specific.destinations,  # no org default (repo-specific only)
@@ -1395,6 +1584,10 @@ def load_ops_yaml(repo_dir: Path | str) -> Optional[RepoConfig]:
     if "checks" in raw:
         raise OpsYamlError(
             path, detail="'checks' is set by the org config only, not by .ops.yaml"
+        )
+    if "sources" in raw:
+        raise OpsYamlError(
+            path, detail="'sources' is set by the org config only, not by .ops.yaml"
         )
     try:
         return RepoConfig.model_validate(
