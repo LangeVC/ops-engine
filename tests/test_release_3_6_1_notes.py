@@ -130,18 +130,15 @@ def test_the_readme_version_badge_follows_the_declared_version():
 
 
 def test_the_readme_names_the_public_mirror():
-    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    declared = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M).group(1)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "git.langevc.com/langevc/ops-engine" in readme
-    assert re.search(r"GitHub repository is a mirror", readme)
+    # The canonical home is not named: the README says only that it is
+    # self-hosted and that this GitHub copy is a read-only mirror.
+    assert "**Public mirror.**" in readme
+    assert "canonical repository is hosted on our self-hosted git" in readme
+    assert "read-only mirror" in readme
+    assert "canonical repository is maintained on self-hosted infrastructure" in readme
+    assert "git.langevc.com" not in readme
     assert "github.com/LangeVC/ops-engine" in readme
-    # The provenance block names the released version beside the mirror; that
-    # version moves on with each release, so it follows the declared version.
-    assert re.search(
-        r"%s[^\n]*\bmirror\b|\bmirror\b[^\n]*%s" % (re.escape(declared), re.escape(declared)),
-        readme,
-    )
 
 
 def test_the_release_title_policy_matches_the_title_the_workflow_renders():
