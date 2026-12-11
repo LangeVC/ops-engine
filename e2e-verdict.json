@@ -1,5 +1,5 @@
 {
- "candidate_sha": "bb55965ff7b4938555e13dfb8aa0311e7cc9bd41",
+ "candidate_sha": "2c056f636b18415a223079085da61ea3f19961d7",
  "result": "green",
  "runs": [
   {
@@ -49,7 +49,7 @@
    "names": "forgejo: missing asset 'release-e2e-0.1.1.zip'; github: missing asset 'release-e2e-0.1.1.zip'"
   }
  ],
- "engine": "ops-engine 3.8.2 wheel built from bb55965 (sha256 3bca308a6e0eb54d2ac11007ff4296f05eecfa9323931d262952186eafa733cd)",
- "harness": "release-e2e main a46effa; every GitHub 'Release (GitHub)' run of the passes executed on a46effa; runs 1 to 3 each with the six REA-021 orderings and the real run gate (GitHub runs 48101730146, 48102186589, 48102611721), declared-template alone, negative control removing a published asset. Not repeated: the real GitHub run on an older wheel. One non-gated GitHub run (48101902434, layover-first of run 2) failed with a 404 reading back the release; the likely cause is the harness cleanup deleting it while the workflow still verified (not proven). A leftover v0.1.7 release of the declared-template run was removed afterwards.",
- "produced_at": "2026-12-08T16:10:00Z"
+ "engine": "ops-engine 3.8.3 wheel built from 2c056f6 (sha256 f690aa97d03623ce1158a95fe6f9fa625fcc2576a815b07e89f7d414e6707d6e), installed in the harness interpreter",
+ "harness": "release-e2e main bee75e2 (vendor PR 17 merged, GitHub main identical); runs 1 to 3 each with the six REA-021 orderings and the real run gate (GitHub runs 48680271864, 48680571195, 48680841115), declared-template alone, negative control. A first rerun was discarded: the harness interpreter still held the previous 3.8.3 build without the 5xx duplicate fix (concurrent failed with the Forgejo 500 again); evidence kept apart. The earlier red verdict (9501fe8, Forgejo 500 on concurrent) led to PR 90.",
+ "produced_at": "2026-12-11T00:00:00Z"
 }
