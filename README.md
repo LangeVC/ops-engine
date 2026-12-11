@@ -13,10 +13,11 @@
 
 ---
 
-> **Repository provenance.** The canonical home of this repository is Forgejo
-> at `git.langevc.com/langevc/ops-engine`. The GitHub repository is a mirror.
-> Release 3.8.3 is published on the canonical Forgejo and on its public mirror,
-> the GitHub repository, with the body written on each destination.
+> [!NOTE]
+> **Public mirror.** The canonical repository is hosted on our self-hosted git.
+> This GitHub copy is a read-only mirror kept in sync for visibility and
+> installation. Bug reports are welcome via Issues; pull requests are applied
+> upstream and synced back here.
 
 ## The Problem
 
@@ -345,3 +346,5 @@ decision set is recorded in [CONTRACT.md](CONTRACT.md).
 ## License
 
 Licensed under the Apache License 2.0. See [LICENSE](LICENSE) for details.
+
+The canonical repository is maintained on self-hosted infrastructure. The GitHub repository serves as the public release and distribution mirror. Pull requests and issues submitted via GitHub are welcomed and synchronized automatically.

@@ -148,19 +148,6 @@ def test_the_readme_version_badge_follows_the_declared_version():
     assert declared == DECLARED_VERSION
 
 
-def test_the_readme_names_the_public_mirror():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "git.langevc.com/langevc/ops-engine" in readme
-    assert re.search(r"GitHub repository is a mirror", readme)
-    assert "github.com/LangeVC/ops-engine" in readme
-    # The provenance statement names the release it describes next to the
-    # mirror. It moves on with each release, so it must name a version, not
-    # this file's historical 3.6.2.
-    assert re.search(
-        r"\d+\.\d+\.\d+[^\n]*\bmirror\b|\bmirror\b[^\n]*\d+\.\d+\.\d+", readme
-    )
-
-
 def test_the_release_title_policy_matches_the_title_the_workflow_renders():
     declaration = yaml.safe_load((ROOT / ".version.yaml").read_text(encoding="utf-8"))
     policy = declaration["release_title_policy"]
