@@ -1,7 +1,27 @@
 {
- "candidate_sha": "2c056f636b18415a223079085da61ea3f19961d7",
+ "candidate_sha": "1443a3e719bf5ce8e0f9073c45ea7732ac985dd9",
  "result": "green",
  "runs": [
+  {
+   "name": "pre-concurrent1",
+   "ok": true
+  },
+  {
+   "name": "pre-concurrent2",
+   "ok": true
+  },
+  {
+   "name": "pre-concurrent3",
+   "ok": true
+  },
+  {
+   "name": "pre-concurrent4",
+   "ok": true
+  },
+  {
+   "name": "pre-concurrent5",
+   "ok": true
+  },
   {
    "name": "run1",
    "ok": true
@@ -49,7 +69,7 @@
    "names": "forgejo: missing asset 'release-e2e-0.1.1.zip'; github: missing asset 'release-e2e-0.1.1.zip'"
   }
  ],
- "engine": "ops-engine 3.8.3 wheel built from 2c056f6 (sha256 f690aa97d03623ce1158a95fe6f9fa625fcc2576a815b07e89f7d414e6707d6e), installed in the harness interpreter",
- "harness": "release-e2e main bee75e2 (vendor PR 17 merged, GitHub main identical); runs 1 to 3 each with the six REA-021 orderings and the real run gate (GitHub runs 48703040850, 48703276777, 48703521849, each verified afterwards at head_sha bee75e2; all 19 'Release (GitHub)' runs of this pass ran on bee75e2), declared-template alone, negative control. Two earlier reruns were discarded, in this order: (1) the stale-engine pass: the harness interpreter still held the previous 3.8.3 build without the 5xx duplicate fix; concurrent failed with the Forgejo 500 and webhook-redelivery with a GitHub upload 404. (2) the wrong-base pass: the harness resolved its base tag v0.1.0 to b784aad, so its gated GitHub runs (48680271864, 48680571195, 48680841115) executed the pre-fix wheel; the base tag was moved to bee75e2 locally and the whole set rerun. Evidence of both is kept apart. The first red verdict (9501fe8, Forgejo 500 on concurrent) led to PR 90. Limits: the create race is probabilistic (reproduced 4 of 5 rounds with two parallel creates), so three green passes do not prove the 5xx path was exercised in them; the fix is covered by the unit test against base and by the direct race probe. The harness evidence does not record the engine version of its interpreter; the installed files were compared with the vendored wheel afterwards (identical). The GitHub half of declared-template probably converged a release object left over from the wrong-base pass instead of creating one (unconfirmed, the objects are cleaned up).",
- "produced_at": "2026-12-11T03:14:17Z"
+ "engine": "ops-engine 3.8.4 wheel built from 1443a3e (git archive 1443a3e, SOURCE_DATE_EPOCH=1700000000, uv build --wheel; sha256 e9570bc13ed14ac3d9294609947ec2b30afe71a3779ccc895cf10c4aee5cf9bd, two builds byte-identical to each other and to release-e2e vendor/ops_engine-3.8.4-py3-none-any.whl), installed from that vendored wheel into a fresh harness interpreter; before the runs all 36 installed package files were compared with the wheel (identical) and the interpreter reported ops-engine 3.8.4",
+ "harness": "release-e2e main 4a37c33 (vendor PR 18 and harness PR 19 merged; Forgejo default branch and GitHub main both at 4a37c33), fresh worktree at 4a37c33, base tag v0.1.0 resolved to 4a37c33 before every pass, so the tag target equals the Forgejo default-branch head; Forgejo tags pushed by git push over the clone's own SSH push URL (--tag-push-url); layover lvc-ops 0fb812d. Pre-run: 5 live runs of the concurrent ordering alone (tag v0.1.3, created afresh and deleted by the harness each time): 5 of 5 green. Full pass: runs 1 to 3 each with the six REA-021 orderings and the real run gate (GitHub runs 49168675544, 49168935662, 49169184290 for v0.1.6, each verified afterwards at head_sha 4a37c33 and conclusion success), declared-template alone (green), negative control (red as expected, naming the missing file on both forges). All 20 'Release (GitHub)' runs of the counted pass ran on 4a37c33. Discards, each once: (1) a first full-pass attempt stopped at its first cleanup step on a quoting error in the operator's run script, before any run (no evidence produced); (2) a second full-pass attempt ended with the expected exits (runs 1 to 3 and declared-template 0, control 1), but a variable clash in the run script wrote runs 1 to 3 to one file, so runs 1 and 2 had no evidence; the whole pass was discarded and rerun once, and its files are kept apart (discarded-pass1/). Nothing red was discarded. Limits: the local layover cannot release on this Mac: its push handler refuses because the mount /var/lib/langevc-ops does not exist and dead-letters every tag event it receives (7 in each full run, 1 in each single-ordering run, per the layover logs kept with the evidence), so the layover is not a writer in these runs; the releases are made by the harness's in-process workflow actor, the tag actor and the real GitHub workflow. Consequently the race of two uploaders on one release is not exercised (live layover assets none, the offline layover publishes nothing; LVC-327 open). With the post-push wait, concurrent no longer races Forgejo's tag-row write; the engine's behaviour in that window rests on separate local measurements (400 paired runs on Forgejo 17.0.2, PR 96), not on this pass. The create race is probabilistic, so green runs do not prove the 5xx path was taken. The run gate reads only the v0.1.6 run per pass; the other 'Release (GitHub)' runs are ungated: in the counted pass 19 succeeded and one failed (49169283187, v0.1.7 of declared-template, 'release for v0.1.7 not found after publication', at the second the harness cleanup ended, so most likely the cleanup had already deleted the release; unconfirmed); the discarded pass had two such failures (49167612941 v0.1.4, 49167645581 v0.1.5, same message). The production langevc-ops-bot reacts to webhooks on release-e2e and is a third actor that was not disabled; whether it wrote in these runs is unconfirmed. After pre-run 5 the real workflow run 49167250957 re-created the GitHub release and tag v0.1.3 after the harness cleanup; both were deleted by hand before the full pass, and the full pass checked for such leftovers after each run (once the GitHub runs had completed) and found none. Both E2E repositories held 0 releases and 0 tags afterwards. The harness evidence does not record the interpreter's engine version; it was checked before the runs.",
+ "produced_at": "2026-12-13T21:59:50Z"
 }
