@@ -1,0 +1,200 @@
+"""OE-104: attach tolerates a concurrent run and a 404 from the asset upload.
+
+Measured on elementeer-mcp (v2.5.2 on 3.7.4 and v2.5.7 on 3.8.3): the push
+event and the tag-create event of one tag start two runs in the same second.
+The loser's upload to ``uploads.github.com/.../releases/<id>/assets`` answered
+404, the destination was reported ``failed`` and the report's ``failure`` was
+``null``, although the other run ended with every file stored.
+
+The fake is an ``httpx`` transport behind the real GitHub adapter. The
+release the upload names (``stale_id``) no longer accepts uploads, the release
+the tag resolves to now (``current_id``) does.
+"""
+
+import hashlib
+import logging
+
+import httpx
+import pytest
+
+from ops_engine.adapters.github_adapter import GithubAdapter
+from ops_engine.config_loader import OpsEngineConfig
+from ops_engine.modules.release import (
+    AssetUploadConflict,
+    ReleaseHandler,
+    _upload_asset_converging,
+    upload_failure_detail,
+)
+from ops_engine.release_attach import render_report
+
+REPO = "elementeer/elementeer-mcp"
+TAG = "v2.5.7"
+NAME = "elementeer-mcp-v2.5.7.tgz"
+DATA = b"built bytes\n"
+STALE_ID = 479977714
+CURRENT_ID = 479977999
+
+
+class FakeGithub:
+    def __init__(self, *, create_id=STALE_ID, current_id=CURRENT_ID,
+                 uploads_404_always=False, stored=None, find_none=False):
+        self.create_id = create_id
+        self.current_id = current_id
+        self.uploads_404_always = uploads_404_always
+        self.find_none = find_none
+        self.stored: dict[int, dict[str, bytes]] = {current_id: dict(stored or {})}
+        self.calls: list[tuple[str, str]] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path, method = request.url.path, request.method
+        self.calls.append((method, path))
+        if method == "GET" and path == f"/repos/{REPO}/releases/tags/{TAG}":
+            if self.find_none:
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(200, json=self._release(self.current_id))
+        if method == "GET" and path.endswith("/assets"):
+            rid = int(path.split("/")[-2])
+            return httpx.Response(200, json=self._assets(rid) if page(request) == "1" else [])
+        if method == "POST" and path == f"/repos/{REPO}/releases":
+            return httpx.Response(201, json={"id": self.create_id})
+        if method == "POST" and path.endswith("/assets"):
+            rid = int(path.split("/")[-2])
+            if self.uploads_404_always or rid != self.current_id:
+                return httpx.Response(404, json={"message": "Not Found"})
+            self.stored[rid][request.url.params["name"]] = request.content
+            return httpx.Response(201, json={"id": 1})
+        return httpx.Response(500, json={"message": f"unexpected {method} {path}"})
+
+    def _assets(self, rid):
+        return [
+            {"name": n, "size": len(b), "digest": "sha256:" + hashlib.sha256(b).hexdigest()}
+            for n, b in self.stored.get(rid, {}).items()
+        ]
+
+    def _release(self, rid):
+        return {"id": rid, "tag_name": TAG, "name": "x", "body": "", "assets": self._assets(rid)}
+
+    def uploads(self) -> list[int]:
+        return [int(p.split("/")[-2]) for m, p in self.calls if m == "POST" and p.endswith("/assets")]
+
+    def deletes(self) -> list[str]:
+        return [p for m, p in self.calls if m == "DELETE"]
+
+
+def page(request):
+    return request.url.params.get("page", "1")
+
+
+def _adapter(fake: FakeGithub) -> GithubAdapter:
+    adapter = GithubAdapter(token="t", webhook_secret="s")
+    adapter._client = httpx.AsyncClient(
+        base_url="https://api.github.invalid", transport=httpx.MockTransport(fake.handler)
+    )
+    return adapter
+
+
+def _config() -> OpsEngineConfig:
+    return OpsEngineConfig.load({"orgs": {"elementeer": {"repositories": {"elementeer-mcp": {
+        "destinations": [{"forge": "github", "repo": REPO, "role": "release",
+                          "credential_variable": "OPS_TOKEN"}]}}}}})
+
+
+# --- task 1: a 404 on the upload is retried once, against the current release --
+
+
+@pytest.mark.asyncio
+async def test_a_404_upload_is_retried_once_against_the_release_the_tag_resolves_to():
+    fake = FakeGithub()
+    await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    assert fake.uploads() == [STALE_ID, CURRENT_ID]
+    assert fake.stored[CURRENT_ID] == {NAME: DATA}
+    assert fake.deletes() == []
+
+
+@pytest.mark.asyncio
+async def test_a_second_404_stays_a_failure_and_nothing_is_deleted_or_recreated():
+    fake = FakeGithub(uploads_404_always=True)
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    assert caught.value.response.status_code == 404
+    assert fake.uploads() == [STALE_ID, CURRENT_ID]  # one retry, no third attempt
+    assert fake.deletes() == []
+    assert ("POST", f"/repos/{REPO}/releases") not in fake.calls
+
+
+@pytest.mark.asyncio
+async def test_no_release_for_the_tag_keeps_the_first_404():
+    fake = FakeGithub(find_none=True)
+    with pytest.raises(httpx.HTTPStatusError):
+        await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    assert fake.uploads() == [STALE_ID]
+
+
+@pytest.mark.asyncio
+async def test_a_404_without_a_known_tag_is_not_retried():
+    fake = FakeGithub()
+    with pytest.raises(httpx.HTTPStatusError):
+        await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA)
+    assert fake.uploads() == [STALE_ID]
+
+
+# --- task 2: a file the concurrent run stored is converged, not uploaded twice --
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_other_run_stored_is_converged_after_the_404():
+    fake = FakeGithub(stored={NAME: DATA})
+    await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    assert fake.uploads() == [STALE_ID]  # the retry lists first and uploads nothing
+    assert fake.stored[CURRENT_ID] == {NAME: DATA}
+
+
+@pytest.mark.asyncio
+async def test_a_stored_file_with_other_bytes_fails_by_name_after_the_404():
+    fake = FakeGithub(stored={NAME: b"someone else's bytes"})
+    with pytest.raises(AssetUploadConflict, match=NAME):
+        await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    assert fake.stored[CURRENT_ID] == {NAME: b"someone else's bytes"}
+
+
+# --- task 3: the report's "failure" is filled for a failed destination -------
+
+
+@pytest.mark.asyncio
+async def test_the_report_names_status_path_release_id_and_attempt(tmp_path):
+    fake = FakeGithub(uploads_404_always=True)
+    art = tmp_path / "dist"
+    art.mkdir()
+    (art / NAME).write_bytes(DATA)
+    report = await ReleaseHandler.publish_release(
+        _config(), REPO, TAG, "notes", art, adapters=[_adapter(fake)], skip_existing=False,
+    )
+    assert report.failed == ["github:" + REPO]
+    rendered = render_report(report)["destinations"][0]
+    assert rendered["outcome"] == "failed"
+    failure = rendered["failure"]
+    assert failure, "a failed destination must carry a failure"
+    assert "http=404" in failure
+    assert f"path=/repos/{REPO}/releases/{CURRENT_ID}/assets" in failure
+    assert "?" not in failure and "name=" not in failure  # no query string
+    assert f"release_id={CURRENT_ID}" in failure
+    assert "attempt=2" in failure
+
+
+def test_the_failure_detail_is_empty_for_an_error_without_an_http_answer():
+    assert upload_failure_detail(RuntimeError("boom")) == ""
+
+
+# --- task 4: one structured line per destination and attempt ------------------
+
+
+@pytest.mark.asyncio
+async def test_each_attempt_logs_one_structured_line(caplog):
+    fake = FakeGithub()
+    with caplog.at_level(logging.INFO, logger="ops_engine.modules.release"):
+        await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("attach-attempt")]
+    assert len(lines) == 2
+    assert f"release_id={STALE_ID} attempt=1 status=404" in lines[0]
+    assert f"release_id={CURRENT_ID} attempt=2 status=ok" in lines[1]
+    assert all("destination=" in line and "duration_ms=" in line for line in lines)

@@ -569,7 +569,7 @@ order. `outcome` is one of `published`, `converged`, `skipped`, `up-to-date`,
 `rc-skipped`, `verified` or `failed`. `verified` lists each declared
 release-object file found on read-back with the build's own SHA-256 (empty when
 the repository declares none). `failure` is `null` on success and otherwise
-names the destination and the failing file(s). The schema is **additive**: new
+names the destination and the failing file(s). A failed destination never reports `null`: an HTTP error names `http=<status> path=<url path without query> release_id=<id> attempt=<n>`, any other error its class and message. The schema is **additive**: new
 keys may appear; existing keys keep their meaning.
 
 Three per-destination keys carry the REA-016/REA-017 decidable evidence:
