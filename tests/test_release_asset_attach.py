@@ -125,7 +125,9 @@ class FakeDestination:
         if request.method == "GET" and path.endswith("/releases"):
             return httpx.Response(200, json=[self.release])
         if request.method == "GET" and path.endswith(f"/releases/{RELEASE_ID}/assets"):
-            return httpx.Response(200, json=self.release["assets"])
+            # Both forges page this list; a page past the end is empty.
+            page = request.url.params.get("page", "1")
+            return httpx.Response(200, json=self.release["assets"] if page == "1" else [])
         if request.method == "PATCH" and path.endswith(f"/releases/{RELEASE_ID}"):
             body = json.loads(request.content)
             self.patches.append(body)

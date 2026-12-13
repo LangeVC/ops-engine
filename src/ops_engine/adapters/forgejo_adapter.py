@@ -163,17 +163,75 @@ class ForgejoAdapter(ForgeAdapter):
         self, repo_full_name: str, tag_name: str, name: str, body: str,
         draft: bool = False, prerelease: bool = False,
     ) -> dict[str, Any]:
-        resp = await self._request(
-            "POST",
-            f"/repos/{repo_full_name}/releases",
-            json={
-                "tag_name": tag_name,
-                "name": name,
-                "body": body,
-                "draft": draft,
-                "prerelease": prerelease,
-            },
+        path = f"/repos/{repo_full_name}/releases"
+        payload = {
+            "tag_name": tag_name,
+            "name": name,
+            "body": body,
+            "draft": draft,
+            "prerelease": prerelease,
+        }
+        try:
+            resp = await self._request("POST", path, json=payload)
+        except httpx.HTTPStatusError as first:
+            if first.response.status_code != 500:
+                raise
+            return await self._create_release_once_more(
+                first, path, payload, repo_full_name, tag_name
+            )
+        return resp.json()
+
+    async def _create_release_once_more(
+        self,
+        first: httpx.HTTPStatusError,
+        path: str,
+        payload: dict[str, Any],
+        repo_full_name: str,
+        tag_name: str,
+    ) -> dict[str, Any]:
+        """Send the create exactly once more after a 500 nobody can explain.
+
+        Measured 2026-12-13 on Forgejo 17.0.2 (two writers right after a
+        ``git push`` of the tag): the create can run while Forgejo's push
+        handler inserts the hidden tag row, and answers 500 (``UNIQUE
+        constraint failed: release.repo_id, release.tag_name``) although the
+        lookup after it shows no release. By then the tag row exists, and a
+        second create converts it into the release (every such case converged
+        on one rerun).
+
+        Bounds: only a 500; only when the lookup (by tag, then the list)
+        shows nothing, because a visible release is a duplicate that
+        ``release_conflict`` already judges; exactly one more POST, sent
+        past ``_request`` so its own 502/503 resend cannot multiply it. The
+        tag is never deleted or recreated. A lookup error re-raises the first
+        500. A second answer that is an error propagates and is judged as
+        before (409 -> duplicate, a 5xx with a visible release -> duplicate,
+        else failed); a second 500 with nothing visible is the wedged tag
+        row measured on 2026-12-13 and stays a failure, marked
+        ``ops_engine_create`` so the report names the retry.
+        """
+        try:
+            visible = await self.release_exists(repo_full_name, tag_name)
+        except Exception:  # noqa: BLE001 (the first 500 stays the story)
+            raise first
+        if visible:
+            raise first
+        logger.warning(
+            f"Forgejo 500 on create of {tag_name} in {repo_full_name} and no "
+            "release visible; sending the create once more"
         )
+        resp = await self.client.request("POST", path, json=payload)
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as second:
+            second.ops_engine_create = {"attempt": 2, "first_status": 500}
+            if second.response.status_code >= 500:
+                logger.error(
+                    f"Forgejo create of {tag_name} in {repo_full_name} answered "
+                    f"{second.response.status_code} after a 500 retry; the tag "
+                    "row is probably wedged (the tag is not touched)"
+                )
+            raise second from first
         return resp.json()
 
     async def upload_release_asset(

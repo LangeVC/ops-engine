@@ -21,6 +21,7 @@ import pytest
 from ops_engine.adapters.forgejo_adapter import ForgejoAdapter
 from ops_engine.adapters.github_adapter import GithubAdapter
 from ops_engine.config_loader import OpsEngineConfig
+from ops_engine.modules.reconcile import ReconcileHandler
 from ops_engine.modules.release import PublicationReport, ReleaseHandler
 
 REPO = "langevc/ops-engine"
@@ -112,14 +113,21 @@ class RaceFakeDestination:
             if self._get_count == 1:
                 # First lookup: release does not exist yet.
                 return httpx.Response(404, json={"message": "not found"})
-            # Subsequent lookup: release was created (race).
+            # Subsequent lookup: release was created (race), or, after this
+            # run's own create succeeded, the release that create wrote (a
+            # Forgejo by-tag read returns the stored title and body verbatim,
+            # measured 2026-12-13 on 17.0.2).
             return httpx.Response(
                 200,
                 json={
                     "id": RELEASE_ID,
                     "tag_name": TAG,
                     "name": TITLE,
-                    "body": self._body,
+                    "body": (
+                        self.created_body
+                        if self.created_body is not None
+                        else self._body
+                    ),
                 },
             )
         if request.method == "GET" and path.endswith("/releases"):
@@ -396,8 +404,6 @@ class DriftCheckFakeDestination:
         return [(m, p) for m, p in self.calls if m != "GET"]
 
 
-from ops_engine.modules.reconcile import ReconcileHandler
-
 
 @pytest.mark.asyncio
 async def test_drift_check_reports_empty_body():
@@ -515,7 +521,6 @@ async def test_missing_credential_destination_has_body_states_entry(tmp_path):
     MissingCredentialError branch must cause this test to fail.
 
     Every destination gets a body_states entry — criterion 1."""
-    from ops_engine.adapters.factory import Credential, MissingCredentialError
 
     art = tmp_path / "dist"
     art.mkdir(exist_ok=True)
