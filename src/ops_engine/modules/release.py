@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -952,8 +953,14 @@ class ReleaseHandler:
                 report.failed.append(label)
                 report.body_states.setdefault(label, f"failed: {exc}")
                 detail = await _conflict_detail(adapter, destination, tag_name, exc)
-                if detail:
-                    report.failure_details[label] = detail
+                # The report's ``failure`` is never empty for a failed
+                # destination: a 409/422 names the existing release, any
+                # other HTTP error names its status, path, release id and
+                # attempt (OE-104). The audit line keeps the conflict detail.
+                failure = detail or upload_failure_detail(exc) or (
+                    f"{type(exc).__name__}: {exc}"
+                )
+                report.failure_details[label] = failure
                 _audit_destination(audit, tag_name, label, "failed", detail)
             else:
                 report.published.append(label)
@@ -1192,7 +1199,79 @@ class AssetUploadConflict(Exception):
 
     Carries the reason, naming the file. The destination fails with it; a
     stored file is never overwritten or deleted.
+
+    ``release_id`` is the release the conflicting file was looked for on: after
+    a 404 retry that is the current id, not the one the caller planned with.
     """
+
+    release_id: object = None
+
+
+def _moved_note(planned: object, landed: object) -> Optional[str]:
+    """Name the release the files landed on when a 404 retry moved them.
+
+    The decision to write was made about ``planned``; the retry resolved the
+    tag again and wrote into ``landed``, whose title, notes and state were not
+    judged. The report says so instead of naming only the planned release.
+    """
+    if landed == planned:
+        return None
+    return (
+        f"files landed on release_id={landed} after a 404 retry "
+        "(that release's title and notes were not judged)"
+    )
+
+
+def _conflict_id(exc: AssetUploadConflict, planned: object) -> object:
+    """The release id a conflict was judged on: the retried one, else planned."""
+    return planned if exc.release_id is None else exc.release_id
+
+
+def _log_upload_attempt(
+    destination: str,
+    release_id: object,
+    attempt: int,
+    status: object,
+    started: float,
+) -> None:
+    """One structured line per destination and upload attempt (OE-104).
+
+    ``status`` is the HTTP status of the answer, or ``ok`` for a stored file,
+    or the exception class for an error with no HTTP answer. The line is
+    readable from the engine log alone, without the forge's own UI.
+    """
+    logger.info(
+        "attach-attempt destination=%s release_id=%s attempt=%d status=%s "
+        "duration_ms=%d",
+        destination or "-",
+        release_id,
+        attempt,
+        status,
+        int((time.monotonic() - started) * 1000),
+    )
+
+
+def upload_failure_detail(exc: BaseException) -> str:
+    """The report's ``failure`` text for an upload that ended in an HTTP error.
+
+    ``http=<status> path=<url path without query> release_id=<id>
+    attempt=<n>``; empty for an error that carries no HTTP answer. The release
+    id and the attempt number are the ones :func:`_upload_asset_converging`
+    recorded on the exception when its last attempt failed.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return ""
+    parts = [f"http={exc.response.status_code}"]
+    try:
+        parts.append(f"path={exc.request.url.path}")
+    except RuntimeError:  # an error built without a request
+        pass
+    info = getattr(exc, "ops_engine_upload", None) or {}
+    if info.get("release_id") is not None:
+        parts.append(f"release_id={info['release_id']}")
+    if info.get("attempt") is not None:
+        parts.append(f"attempt={info['attempt']}")
+    return " ".join(parts)
 
 
 async def _upload_asset_converging(
@@ -1201,8 +1280,15 @@ async def _upload_asset_converging(
     release_id: object,
     asset_name: str,
     data: bytes,
-) -> None:
-    """Upload one release asset, converging a concurrent attacher's duplicate.
+    *,
+    destination: Optional[Destination] = None,
+    tag_name: Optional[str] = None,
+) -> object:
+    """Upload one release asset, converging a concurrent attacher's work.
+
+    Returns the id of the release the file ended up on: ``release_id``, or the
+    current id after a 404 retry, so a caller uploading several files carries
+    it on instead of paying one 404 per file.
 
     A duplicate answer to the upload (409/422) means another attacher stored
     the name between the listing and the upload (measured 2026-12-03: a
@@ -1212,23 +1298,91 @@ async def _upload_asset_converging(
     where the forge exposes no digest (Forgejo) — is converged, nothing else
     is written and the file is present once. A different digest/size, or a
     name the re-listing does not show, raises :class:`AssetUploadConflict`
-    naming the file. Any other error propagates, so a genuine failure stays a
-    failure.
+    naming the file.
 
-    Every asset upload in this module goes through here; a stored file is
-    never overwritten or deleted.
+    A 404 from the upload (measured 2026-11-30 on v2.5.2 and 2026-12-13 on
+    v2.5.7: two runs of one tag started in the same second, the loser's
+    ``uploads.github.com`` answer was 404) is retried once, and only when the
+    tag is known: the release is read again by tag, its current id is
+    resolved, the assets of that release are listed (a file a concurrent run
+    stored is converged, not uploaded twice) and the missing file is uploaded
+    to that id. A second failure propagates, so a genuine failure stays a
+    failure; the release is never deleted or recreated. Any other error
+    propagates at once.
+
+    Known limit: the retry writes into whatever release the tag resolves to
+    now. On the create path and on every supplement path the decision to write
+    was made about the release seen earlier; the title, notes and state of the
+    resolved release are not compared. Callers report the id the files landed
+    on (:func:`_moved_note`, ``AssetUploadConflict.release_id``) instead of
+    hiding the move. The 404 behaviour is measured on GitHub only; Forgejo's
+    is not.
+
+    Every upload attempt logs one ``attach-attempt`` line. Every asset upload
+    in this module goes through here; a stored file is never overwritten or
+    deleted.
     """
+    label = _destination_label(destination) if destination is not None else repo
+    attempt = 1
+    while True:
+        started = time.monotonic()
+        try:
+            await adapter.upload_release_asset(
+                repo_full_name=repo,
+                release_id=release_id,
+                asset_name=asset_name,
+                data=data,
+            )
+            _log_upload_attempt(label, release_id, attempt, "ok", started)
+            return release_id
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            _log_upload_attempt(label, release_id, attempt, status, started)
+            exc.ops_engine_upload = {"release_id": release_id, "attempt": attempt}
+            if status in (409, 422):
+                break
+            if status != 404 or not tag_name or attempt > 1:
+                raise
+            # The one retry: the release as it is now, by tag. A failing
+            # lookup must not replace the 404 the report is about: the first
+            # error propagates, the lookup error is its context.
+            try:
+                found = await adapter.find_release(repo, tag_name)
+                if not isinstance(found, dict) or found.get("id") is None:
+                    raise exc
+                current_id = found["id"]
+                assets = await adapter.list_release_assets(repo, current_id)
+            except Exception as lookup_error:  # noqa: BLE001
+                if lookup_error is exc:
+                    raise
+                raise exc from lookup_error
+            release_id = current_id
+            if any(
+                isinstance(asset, dict) and asset.get("name") == asset_name
+                for asset in assets or ()
+            ):
+                break
+            attempt += 1
     try:
-        await adapter.upload_release_asset(
-            repo_full_name=repo,
-            release_id=release_id,
-            asset_name=asset_name,
-            data=data,
-        )
-        return
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code not in (409, 422):
-            raise
+        await _converge_stored_asset(adapter, repo, release_id, asset_name, data)
+    except AssetUploadConflict as conflict:
+        conflict.release_id = release_id
+        raise
+    return release_id
+
+
+async def _converge_stored_asset(
+    adapter: ForgeAdapter,
+    repo: str,
+    release_id: object,
+    asset_name: str,
+    data: bytes,
+) -> None:
+    """Judge the file the release already holds under ``asset_name``.
+
+    Raises :class:`AssetUploadConflict` when it is absent or is not this
+    build's file; returns when it is the same file.
+    """
     assets = await adapter.list_release_assets(repo, release_id)
     stored = next(
         (
@@ -1505,14 +1659,18 @@ async def _try_supplement_without_body(
             await adapter.update_release_title(
                 destination.repo, found["id"], release_name
             )
+        upload_id = found["id"]
         for name, data in missing:
-            await _upload_asset_converging(
-                adapter, destination.repo, found["id"], name, data
+            upload_id = await _upload_asset_converging(
+                adapter, destination.repo, upload_id, name, data,
+                destination=destination, tag_name=tag_name,
             )
     except NotImplementedError:
         return False
     except AssetUploadConflict as exc:
-        detail = "; ".join([f"existing_release_id={found['id']}", str(exc)])
+        detail = "; ".join(
+            [f"existing_release_id={_conflict_id(exc, found['id'])}", str(exc)]
+        )
         logger.error(f"partial publication: {label} failed: {detail}")
         report.failed.append(label)
         report.failure_details[label] = detail
@@ -1527,6 +1685,8 @@ async def _try_supplement_without_body(
         parts.append(f"title corrected from {title!r} to {release_name!r}")
     if missing:
         parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+    if moved := _moved_note(found["id"], upload_id):
+        parts.append(moved)
     detail = "; ".join(parts)
     logger.info(f"Release {tag_name} on {label} converged: {detail}")
     report.supplemented.append(label)
@@ -1606,14 +1766,18 @@ async def _try_supplement_body(
             await adapter.update_release_body(
                 destination.repo, found["id"], release_body
             )
+            upload_id = found["id"]
             for name, data in missing:
-                await _upload_asset_converging(
-                    adapter, destination.repo, found["id"], name, data
+                upload_id = await _upload_asset_converging(
+                    adapter, destination.repo, upload_id, name, data,
+                    destination=destination, tag_name=tag_name,
                 )
         except NotImplementedError:
             return False
         except AssetUploadConflict as exc:
-            detail = "; ".join([f"existing_release_id={found['id']}", str(exc)])
+            detail = "; ".join(
+            [f"existing_release_id={_conflict_id(exc, found['id'])}", str(exc)]
+        )
             logger.error(f"partial publication: {label} failed: {detail}")
             report.failed.append(label)
             report.failure_details[label] = detail
@@ -1629,6 +1793,8 @@ async def _try_supplement_body(
         parts.append("body supplemented (was empty)")
         if missing:
             parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+        if moved := _moved_note(found["id"], upload_id):
+            parts.append(moved)
         detail = "; ".join(parts)
         logger.info(f"Release {tag_name} on {label} converged: {detail}")
         report.supplemented.append(label)
@@ -1690,16 +1856,18 @@ async def _try_supplement_body(
             await adapter.update_release_title(
                 destination.repo, found["id"], release_name
             )
+            upload_id = found["id"]
             for name, data in missing:
-                await _upload_asset_converging(
-                    adapter, destination.repo, found["id"], name, data
+                upload_id = await _upload_asset_converging(
+                    adapter, destination.repo, upload_id, name, data,
+                    destination=destination, tag_name=tag_name,
                 )
         except NotImplementedError:
             return False
         except AssetUploadConflict as exc:
             detail = "; ".join(
                 [
-                    f"existing_release_id={found['id']}",
+                    f"existing_release_id={_conflict_id(exc, found['id'])}",
                     f"title is {title!r}, expected {release_name!r}",
                     str(exc),
                 ]
@@ -1719,6 +1887,8 @@ async def _try_supplement_body(
         ]
         if missing:
             parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+        if moved := _moved_note(found["id"], upload_id):
+            parts.append(moved)
         detail = "; ".join(parts)
         logger.info(f"Release {tag_name} on {label} converged: {detail}")
         report.supplemented.append(label)
@@ -1762,10 +1932,13 @@ async def _try_supplement(
         return False
     try:
         detail = await _apply_supplement(
-            adapter, destination, release_name, artifacts, supplement
+            adapter, destination, release_name, artifacts, supplement,
+            tag_name=tag_name,
         )
     except AssetUploadConflict as exc:
-        detail = f"existing_release_id={supplement.release_id}; {exc}"
+        detail = (
+            f"existing_release_id={_conflict_id(exc, supplement.release_id)}; {exc}"
+        )
         logger.error(f"partial publication: {label} failed: {detail}")
         report.failed.append(label)
         report.failure_details[label] = detail
@@ -1829,6 +2002,8 @@ async def _apply_supplement(
     release_name: str,
     artifacts: list[tuple[str, bytes]],
     plan: _Supplement,
+    *,
+    tag_name: Optional[str] = None,
 ) -> str:
     """Carry out a plan: correct the title, then upload the missing files.
 
@@ -1846,12 +2021,16 @@ async def _apply_supplement(
             destination.repo, plan.release_id, release_name
         )
         parts.append(f"title corrected from {plan.old_title!r} to {release_name!r}")
+    upload_id = plan.release_id
     for name, data in plan.missing:
-        await _upload_asset_converging(
-            adapter, destination.repo, plan.release_id, name, data
+        upload_id = await _upload_asset_converging(
+            adapter, destination.repo, upload_id, name, data,
+            destination=destination, tag_name=tag_name,
         )
     if plan.missing:
         parts.append("uploaded: " + ", ".join(n for n, _ in plan.missing))
+    if moved := _moved_note(plan.release_id, upload_id):
+        parts.append(moved)
     return "; ".join(parts)
 
 
@@ -1956,8 +2135,9 @@ async def _publish_to_destination(
         raise
     release_id = created["id"]
     for asset_name, data in artifacts:
-        await _upload_asset_converging(
-            adapter, destination.repo, release_id, asset_name, data
+        release_id = await _upload_asset_converging(
+            adapter, destination.repo, release_id, asset_name, data,
+            destination=destination, tag_name=tag_name,
         )
     return None
 
@@ -2495,7 +2675,8 @@ async def _pull_github_assets(
     for name, data in staged:
         try:
             await _upload_asset_converging(
-                adapter, destination.repo, target_id, name, data
+                adapter, destination.repo, target_id, name, data,
+                destination=destination, tag_name=tag_name,
             )
             uploaded = await adapter.find_release(destination.repo, tag_name)
             re_assets = await adapter.list_release_assets(
