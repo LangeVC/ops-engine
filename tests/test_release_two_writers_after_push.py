@@ -12,7 +12,7 @@ and the workflow's ``release-attach`` both with ``skip_existing=True``.
    the large repository 8 of 50 tags ended with no release at all. A single
    rerun converged every such tag: the second create converts the tag row.
 2. Duplicate assets (M2/M3). Forgejo accepts the same asset name twice (201):
-   with a 3 s pause 49 of 50 tags carried the file twice, without one up to
+   with a 3 s pause 50 of 50 tags carried the file twice, without one up to
    20 of 50.
 3. Silent overwrite. Both creates answered 201 on the SAME release id (each
    converts the tag row), the last writer's title and notes stayed, and both
