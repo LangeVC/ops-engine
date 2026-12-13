@@ -1258,8 +1258,12 @@ async def _upload_asset_converging(
     *,
     destination: Optional[Destination] = None,
     tag_name: Optional[str] = None,
-) -> None:
+) -> object:
     """Upload one release asset, converging a concurrent attacher's work.
+
+    Returns the id of the release the file ended up on: ``release_id``, or the
+    current id after a 404 retry, so a caller uploading several files carries
+    it on instead of paying one 404 per file.
 
     A duplicate answer to the upload (409/422) means another attacher stored
     the name between the listing and the upload (measured 2026-12-03: a
@@ -1297,7 +1301,7 @@ async def _upload_asset_converging(
                 data=data,
             )
             _log_upload_attempt(label, release_id, attempt, "ok", started)
-            return
+            return release_id
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             _log_upload_attempt(label, release_id, attempt, status, started)
@@ -1306,12 +1310,20 @@ async def _upload_asset_converging(
                 break
             if status != 404 or not tag_name or attempt > 1:
                 raise
-            # The one retry: the release as it is now, by tag.
-            found = await adapter.find_release(repo, tag_name)
-            if not isinstance(found, dict) or found.get("id") is None:
-                raise
-            release_id = found["id"]
-            assets = await adapter.list_release_assets(repo, release_id)
+            # The one retry: the release as it is now, by tag. A failing
+            # lookup must not replace the 404 the report is about: the first
+            # error propagates, the lookup error is its context.
+            try:
+                found = await adapter.find_release(repo, tag_name)
+                if not isinstance(found, dict) or found.get("id") is None:
+                    raise exc
+                current_id = found["id"]
+                assets = await adapter.list_release_assets(repo, current_id)
+            except Exception as lookup_error:  # noqa: BLE001
+                if lookup_error is exc:
+                    raise
+                raise exc from lookup_error
+            release_id = current_id
             if any(
                 isinstance(asset, dict) and asset.get("name") == asset_name
                 for asset in assets or ()
@@ -1319,6 +1331,7 @@ async def _upload_asset_converging(
                 break
             attempt += 1
     await _converge_stored_asset(adapter, repo, release_id, asset_name, data)
+    return release_id
 
 
 async def _converge_stored_asset(
@@ -1609,9 +1622,10 @@ async def _try_supplement_without_body(
             await adapter.update_release_title(
                 destination.repo, found["id"], release_name
             )
+        upload_id = found["id"]
         for name, data in missing:
-            await _upload_asset_converging(
-                adapter, destination.repo, found["id"], name, data,
+            upload_id = await _upload_asset_converging(
+                adapter, destination.repo, upload_id, name, data,
                 destination=destination, tag_name=tag_name,
             )
     except NotImplementedError:
@@ -1711,9 +1725,10 @@ async def _try_supplement_body(
             await adapter.update_release_body(
                 destination.repo, found["id"], release_body
             )
+            upload_id = found["id"]
             for name, data in missing:
-                await _upload_asset_converging(
-                    adapter, destination.repo, found["id"], name, data,
+                upload_id = await _upload_asset_converging(
+                    adapter, destination.repo, upload_id, name, data,
                     destination=destination, tag_name=tag_name,
                 )
         except NotImplementedError:
@@ -1796,9 +1811,10 @@ async def _try_supplement_body(
             await adapter.update_release_title(
                 destination.repo, found["id"], release_name
             )
+            upload_id = found["id"]
             for name, data in missing:
-                await _upload_asset_converging(
-                    adapter, destination.repo, found["id"], name, data,
+                upload_id = await _upload_asset_converging(
+                    adapter, destination.repo, upload_id, name, data,
                     destination=destination, tag_name=tag_name,
                 )
         except NotImplementedError:
@@ -1956,9 +1972,10 @@ async def _apply_supplement(
             destination.repo, plan.release_id, release_name
         )
         parts.append(f"title corrected from {plan.old_title!r} to {release_name!r}")
+    upload_id = plan.release_id
     for name, data in plan.missing:
-        await _upload_asset_converging(
-            adapter, destination.repo, plan.release_id, name, data,
+        upload_id = await _upload_asset_converging(
+            adapter, destination.repo, upload_id, name, data,
             destination=destination, tag_name=tag_name,
         )
     if plan.missing:
@@ -2067,7 +2084,7 @@ async def _publish_to_destination(
         raise
     release_id = created["id"]
     for asset_name, data in artifacts:
-        await _upload_asset_converging(
+        release_id = await _upload_asset_converging(
             adapter, destination.repo, release_id, asset_name, data,
             destination=destination, tag_name=tag_name,
         )

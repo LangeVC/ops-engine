@@ -37,7 +37,8 @@ CURRENT_ID = 479977999
 
 class FakeGithub:
     def __init__(self, *, create_id=STALE_ID, current_id=CURRENT_ID,
-                 uploads_404_always=False, stored=None, find_none=False):
+                 uploads_404_always=False, stored=None, find_none=False, find_status=None):
+        self.find_status = find_status
         self.create_id = create_id
         self.current_id = current_id
         self.uploads_404_always = uploads_404_always
@@ -49,6 +50,8 @@ class FakeGithub:
         path, method = request.url.path, request.method
         self.calls.append((method, path))
         if method == "GET" and path == f"/repos/{REPO}/releases/tags/{TAG}":
+            if self.find_status:
+                return httpx.Response(self.find_status, json={"message": "boom"})
             if self.find_none:
                 return httpx.Response(404, json={"message": "Not Found"})
             return httpx.Response(200, json=self._release(self.current_id))
@@ -198,3 +201,52 @@ async def test_each_attempt_logs_one_structured_line(caplog):
     assert f"release_id={STALE_ID} attempt=1 status=404" in lines[0]
     assert f"release_id={CURRENT_ID} attempt=2 status=ok" in lines[1]
     assert all("destination=" in line and "duration_ms=" in line for line in lines)
+
+
+# --- review of PR 93: behaviour through publish_release, one 404 per release --
+
+
+def _artifacts(tmp_path, *names):
+    art = tmp_path / "dist"
+    art.mkdir(exist_ok=True)
+    for name in names:
+        (art / name).write_bytes(DATA + name.encode())
+    return art
+
+
+@pytest.mark.asyncio
+async def test_publish_release_recovers_from_a_stale_release_id(tmp_path):
+    # The release the run just created is not the one the tag resolves to now:
+    # the first upload answers 404. On main the destination ends failed.
+    fake = FakeGithub()
+    report = await ReleaseHandler.publish_release(
+        _config(), REPO, TAG, "notes", _artifacts(tmp_path, NAME),
+        adapters=[_adapter(fake)], skip_existing=False,
+    )
+    assert report.failed == []
+    assert report.published == ["github:" + REPO]
+    assert fake.uploads() == [STALE_ID, CURRENT_ID]
+    assert list(fake.stored[CURRENT_ID]) == [NAME]
+
+
+@pytest.mark.asyncio
+async def test_the_current_id_is_carried_on_to_the_next_file(tmp_path):
+    fake = FakeGithub()
+    other = "elementeer-mcp-v2.5.7.sha256"
+    report = await ReleaseHandler.publish_release(
+        _config(), REPO, TAG, "notes", _artifacts(tmp_path, NAME, other),
+        adapters=[_adapter(fake)], skip_existing=False,
+    )
+    assert report.failed == []
+    # one 404 for the release, not one per file
+    assert fake.uploads() == [STALE_ID, CURRENT_ID, CURRENT_ID]
+    assert set(fake.stored[CURRENT_ID]) == {NAME, other}
+
+
+@pytest.mark.asyncio
+async def test_a_failing_lookup_does_not_replace_the_first_404():
+    fake = FakeGithub(find_status=500)
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
+    assert caught.value.response.status_code == 404
+    assert upload_failure_detail(caught.value).endswith(f"release_id={STALE_ID} attempt=1")
