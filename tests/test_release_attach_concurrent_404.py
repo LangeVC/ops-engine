@@ -23,6 +23,9 @@ from ops_engine.modules.release import (
     AssetUploadConflict,
     ReleaseHandler,
     _apply_supplement,
+    PublicationReport,
+    _try_supplement_body,
+    _try_supplement_without_body,
     _conflict_id,
     _Supplement,
     _upload_asset_converging,
@@ -40,7 +43,10 @@ CURRENT_ID = 479977999
 
 class FakeGithub:
     def __init__(self, *, create_id=STALE_ID, current_id=CURRENT_ID,
-                 uploads_404_always=False, stored=None, find_none=False, find_status=None):
+                 uploads_404_always=False, stored=None, find_none=False, find_status=None,
+                 find_ids=None, body=""):
+        self.find_ids = list(find_ids or [])
+        self.body = body
         self.find_status = find_status
         self.create_id = create_id
         self.current_id = current_id
@@ -57,10 +63,13 @@ class FakeGithub:
                 return httpx.Response(self.find_status, json={"message": "boom"})
             if self.find_none:
                 return httpx.Response(404, json={"message": "Not Found"})
-            return httpx.Response(200, json=self._release(self.current_id))
+            rid = self.find_ids.pop(0) if len(self.find_ids) > 1 else (self.find_ids[0] if self.find_ids else self.current_id)
+            return httpx.Response(200, json=self._release(rid))
         if method == "GET" and path.endswith("/assets"):
             rid = int(path.split("/")[-2])
             return httpx.Response(200, json=self._assets(rid) if page(request) == "1" else [])
+        if method == "PATCH" and path.startswith(f"/repos/{REPO}/releases/"):
+            return httpx.Response(200, json={})
         if method == "POST" and path == f"/repos/{REPO}/releases":
             return httpx.Response(201, json={"id": self.create_id})
         if method == "POST" and path.endswith("/assets"):
@@ -78,7 +87,7 @@ class FakeGithub:
         ]
 
     def _release(self, rid):
-        return {"id": rid, "tag_name": TAG, "name": "x", "body": "", "assets": self._assets(rid)}
+        return {"id": rid, "tag_name": TAG, "name": "x", "body": self.body, "assets": self._assets(rid)}
 
     def uploads(self) -> list[int]:
         return [int(p.split("/")[-2]) for m, p in self.calls if m == "POST" and p.endswith("/assets")]
@@ -298,3 +307,54 @@ async def test_a_conflict_after_the_retry_carries_the_retried_release_id():
 
 def _destination():
     return _config().orgs["elementeer"].repositories["elementeer-mcp"].destinations[0]
+
+
+# --- review round 3: every supplement path reports the landed release ---------
+
+LABEL = "github:" + REPO
+NOTES = "## notes\nbody"
+
+
+async def _run_path(path, fake):
+    adapter, dest, report = _adapter(fake), _destination(), PublicationReport()
+    audit: list[str] = []
+    arts = [(NAME, DATA)]
+    if path == "without_body":
+        await _try_supplement_without_body(
+            adapter, dest, report, audit, TAG, LABEL, "title", arts
+        )
+    else:
+        # "empty_body": found body is empty; "title_only": found body already
+        # equals the body this call would write
+        await _try_supplement_body(
+            adapter, dest, report, audit, TAG, LABEL, "title", NOTES, NOTES, arts
+        )
+    return report, audit
+
+
+def _fake_for(path, **kw):
+    body = NOTES if path == "title_only" else ""
+    return FakeGithub(find_ids=[STALE_ID, CURRENT_ID], body=body, **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["without_body", "empty_body", "title_only"])
+async def test_every_supplement_path_names_the_release_the_files_landed_on(path):
+    fake = _fake_for(path)
+    report, audit = await _run_path(path, fake)
+    assert report.failed == []
+    assert f"files landed on release_id={CURRENT_ID}" in " ".join(audit)
+    assert report.supplemented == [LABEL]
+    assert fake.uploads() == [STALE_ID, CURRENT_ID]
+    assert list(fake.stored[CURRENT_ID]) == [NAME]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["without_body", "empty_body", "title_only"])
+async def test_every_supplement_path_names_the_retried_release_in_a_conflict(path):
+    fake = _fake_for(path, stored={NAME: b"other bytes"})
+    report, _ = await _run_path(path, fake)
+    assert report.failed == [LABEL]
+    detail = report.failure_details[LABEL]
+    assert f"existing_release_id={CURRENT_ID}" in detail
+    assert str(STALE_ID) not in detail
