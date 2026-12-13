@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.8.4
 
 Found in the first runs on 3.8.3 and already present on 3.7.4: a tag whose push event and create event start two runs in the same second (elementeer-mcp v2.5.2 and v2.5.7). The loser's upload to `uploads.github.com/.../releases/<id>/assets` answered 404, the destination was reported `failed`, and the report's `failure` was `null`, although the other run ended with every file stored.
 
