@@ -22,6 +22,9 @@ from ops_engine.config_loader import OpsEngineConfig
 from ops_engine.modules.release import (
     AssetUploadConflict,
     ReleaseHandler,
+    _apply_supplement,
+    _conflict_id,
+    _Supplement,
     _upload_asset_converging,
     upload_failure_detail,
 )
@@ -250,3 +253,48 @@ async def test_a_failing_lookup_does_not_replace_the_first_404():
         await _upload_asset_converging(_adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG)
     assert caught.value.response.status_code == 404
     assert upload_failure_detail(caught.value).endswith(f"release_id={STALE_ID} attempt=1")
+
+
+# --- review round 2: the report names the release the files landed on ---------
+
+
+@pytest.mark.asyncio
+async def test_a_supplement_that_moved_names_the_release_the_files_landed_on():
+    # The plan was made about STALE_ID (notes and title judged there); the 404
+    # retry wrote into CURRENT_ID, which nobody judged. The detail says so.
+    fake = FakeGithub()
+    plan = _Supplement(STALE_ID, None, [(NAME, DATA)])
+    detail = await _apply_supplement(
+        _adapter(fake), _destination(), "x", [(NAME, DATA)], plan, tag_name=TAG
+    )
+    assert f"existing_release_id={STALE_ID}" in detail
+    assert f"files landed on release_id={CURRENT_ID}" in detail
+    assert "not judged" in detail
+    assert fake.uploads() == [STALE_ID, CURRENT_ID]
+
+
+@pytest.mark.asyncio
+async def test_a_supplement_that_did_not_move_adds_no_note():
+    fake = FakeGithub(create_id=CURRENT_ID)
+    plan = _Supplement(CURRENT_ID, None, [(NAME, DATA)])
+    detail = await _apply_supplement(
+        _adapter(fake), _destination(), "x", [(NAME, DATA)], plan, tag_name=TAG
+    )
+    assert "landed" not in detail
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_after_the_retry_carries_the_retried_release_id():
+    fake = FakeGithub(stored={NAME: b"other bytes"})
+    with pytest.raises(AssetUploadConflict) as caught:
+        await _upload_asset_converging(
+            _adapter(fake), REPO, STALE_ID, NAME, DATA, tag_name=TAG
+        )
+    assert caught.value.release_id == CURRENT_ID
+    assert _conflict_id(caught.value, STALE_ID) == CURRENT_ID
+    # a conflict that never retried falls back to the planned id
+    assert _conflict_id(AssetUploadConflict("x"), STALE_ID) == STALE_ID
+
+
+def _destination():
+    return _config().orgs["elementeer"].repositories["elementeer-mcp"].destinations[0]

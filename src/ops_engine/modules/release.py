@@ -1199,7 +1199,32 @@ class AssetUploadConflict(Exception):
 
     Carries the reason, naming the file. The destination fails with it; a
     stored file is never overwritten or deleted.
+
+    ``release_id`` is the release the conflicting file was looked for on: after
+    a 404 retry that is the current id, not the one the caller planned with.
     """
+
+    release_id: object = None
+
+
+def _moved_note(planned: object, landed: object) -> Optional[str]:
+    """Name the release the files landed on when a 404 retry moved them.
+
+    The decision to write was made about ``planned``; the retry resolved the
+    tag again and wrote into ``landed``, whose title, notes and state were not
+    judged. The report says so instead of naming only the planned release.
+    """
+    if landed == planned:
+        return None
+    return (
+        f"files landed on release_id={landed} after a 404 retry "
+        "(that release's title and notes were not judged)"
+    )
+
+
+def _conflict_id(exc: AssetUploadConflict, planned: object) -> object:
+    """The release id a conflict was judged on: the retried one, else planned."""
+    return planned if exc.release_id is None else exc.release_id
 
 
 def _log_upload_attempt(
@@ -1285,6 +1310,14 @@ async def _upload_asset_converging(
     failure; the release is never deleted or recreated. Any other error
     propagates at once.
 
+    Known limit: the retry writes into whatever release the tag resolves to
+    now. On the create path and on every supplement path the decision to write
+    was made about the release seen earlier; the title, notes and state of the
+    resolved release are not compared. Callers report the id the files landed
+    on (:func:`_moved_note`, ``AssetUploadConflict.release_id``) instead of
+    hiding the move. The 404 behaviour is measured on GitHub only; Forgejo's
+    is not.
+
     Every upload attempt logs one ``attach-attempt`` line. Every asset upload
     in this module goes through here; a stored file is never overwritten or
     deleted.
@@ -1330,7 +1363,11 @@ async def _upload_asset_converging(
             ):
                 break
             attempt += 1
-    await _converge_stored_asset(adapter, repo, release_id, asset_name, data)
+    try:
+        await _converge_stored_asset(adapter, repo, release_id, asset_name, data)
+    except AssetUploadConflict as conflict:
+        conflict.release_id = release_id
+        raise
     return release_id
 
 
@@ -1631,7 +1668,9 @@ async def _try_supplement_without_body(
     except NotImplementedError:
         return False
     except AssetUploadConflict as exc:
-        detail = "; ".join([f"existing_release_id={found['id']}", str(exc)])
+        detail = "; ".join(
+            [f"existing_release_id={_conflict_id(exc, found['id'])}", str(exc)]
+        )
         logger.error(f"partial publication: {label} failed: {detail}")
         report.failed.append(label)
         report.failure_details[label] = detail
@@ -1646,6 +1685,8 @@ async def _try_supplement_without_body(
         parts.append(f"title corrected from {title!r} to {release_name!r}")
     if missing:
         parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+    if moved := _moved_note(found["id"], upload_id):
+        parts.append(moved)
     detail = "; ".join(parts)
     logger.info(f"Release {tag_name} on {label} converged: {detail}")
     report.supplemented.append(label)
@@ -1734,7 +1775,9 @@ async def _try_supplement_body(
         except NotImplementedError:
             return False
         except AssetUploadConflict as exc:
-            detail = "; ".join([f"existing_release_id={found['id']}", str(exc)])
+            detail = "; ".join(
+            [f"existing_release_id={_conflict_id(exc, found['id'])}", str(exc)]
+        )
             logger.error(f"partial publication: {label} failed: {detail}")
             report.failed.append(label)
             report.failure_details[label] = detail
@@ -1750,6 +1793,8 @@ async def _try_supplement_body(
         parts.append("body supplemented (was empty)")
         if missing:
             parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+        if moved := _moved_note(found["id"], upload_id):
+            parts.append(moved)
         detail = "; ".join(parts)
         logger.info(f"Release {tag_name} on {label} converged: {detail}")
         report.supplemented.append(label)
@@ -1822,7 +1867,7 @@ async def _try_supplement_body(
         except AssetUploadConflict as exc:
             detail = "; ".join(
                 [
-                    f"existing_release_id={found['id']}",
+                    f"existing_release_id={_conflict_id(exc, found['id'])}",
                     f"title is {title!r}, expected {release_name!r}",
                     str(exc),
                 ]
@@ -1842,6 +1887,8 @@ async def _try_supplement_body(
         ]
         if missing:
             parts.append("uploaded: " + ", ".join(n for n, _ in missing))
+        if moved := _moved_note(found["id"], upload_id):
+            parts.append(moved)
         detail = "; ".join(parts)
         logger.info(f"Release {tag_name} on {label} converged: {detail}")
         report.supplemented.append(label)
@@ -1889,7 +1936,9 @@ async def _try_supplement(
             tag_name=tag_name,
         )
     except AssetUploadConflict as exc:
-        detail = f"existing_release_id={supplement.release_id}; {exc}"
+        detail = (
+            f"existing_release_id={_conflict_id(exc, supplement.release_id)}; {exc}"
+        )
         logger.error(f"partial publication: {label} failed: {detail}")
         report.failed.append(label)
         report.failure_details[label] = detail
@@ -1980,6 +2029,8 @@ async def _apply_supplement(
         )
     if plan.missing:
         parts.append("uploaded: " + ", ".join(n for n, _ in plan.missing))
+    if moved := _moved_note(plan.release_id, upload_id):
+        parts.append(moved)
     return "; ".join(parts)
 
 
