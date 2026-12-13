@@ -936,7 +936,9 @@ class ReleaseHandler:
                     # The create call answered a duplicate: the destination
                     # already holds the release, whether or not the pre-flight
                     # lookup could see it (a draft, or no write access to the
-                    # list). Continue with that object, the same judgement as
+                    # list), or, on Forgejo, the create answered 201 but the
+                    # read-back shows another writer's title or notes on the
+                    # same release. Continue with that object, the same judgement as
                     # for a release the lookup showed (REA-011, OE-042a).
                     await _judge_existing_release(
                         adapter, destination, report, audit, tag_name, label,
@@ -1271,6 +1273,17 @@ def upload_failure_detail(exc: BaseException) -> str:
         parts.append(f"release_id={info['release_id']}")
     if info.get("attempt") is not None:
         parts.append(f"attempt={info['attempt']}")
+    # A create the Forgejo adapter sent once more after an unexplained 500
+    # (no release visible) and that failed again: the retry is named, and a
+    # second server error is the wedged tag row measured on 2026-12-13.
+    create = getattr(exc, "ops_engine_create", None) or {}
+    if create.get("attempt") is not None:
+        parts.append(
+            f"create_attempt={create['attempt']} "
+            f"after_http={create.get('first_status')}"
+        )
+        if exc.response.status_code >= 500:
+            parts.append("no release visible (tag row probably wedged)")
     return " ".join(parts)
 
 
@@ -1318,11 +1331,18 @@ async def _upload_asset_converging(
     hiding the move. The 404 behaviour is measured on GitHub only; Forgejo's
     is not.
 
+    Before the first attempt the release's files are listed again
+    (:func:`_already_stored`): a name already stored with this build's bytes
+    is not uploaded twice, one with other bytes is a conflict. That narrows
+    the duplicate-upload window on Forgejo; it cannot close it.
+
     Every upload attempt logs one ``attach-attempt`` line. Every asset upload
     in this module goes through here; a stored file is never overwritten or
     deleted.
     """
     label = _destination_label(destination) if destination is not None else repo
+    if await _already_stored(adapter, repo, release_id, asset_name, data, label):
+        return release_id
     attempt = 1
     while True:
         started = time.monotonic()
@@ -1369,6 +1389,65 @@ async def _upload_asset_converging(
         conflict.release_id = release_id
         raise
     return release_id
+
+
+async def _already_stored(
+    adapter: ForgeAdapter,
+    repo: str,
+    release_id: object,
+    asset_name: str,
+    data: bytes,
+    label: str,
+) -> bool:
+    """List the release's files right before an upload; True skips it.
+
+    Forgejo accepts the same asset name twice (measured 2026-12-13 on
+    Forgejo 17.0.2: two writers attaching to one release stored the file
+    twice in 50 of 50 runs with a 3 s pause after the push). Whatever the
+    caller planned from an earlier listing, the name is looked up again
+    here: present with this build's digest (or size, where the forge
+    exposes no digest) is converged and not uploaded; present with other
+    bytes raises :class:`AssetUploadConflict` naming the file, so nothing
+    is written next to it.
+
+    This NARROWS the window, it cannot close it: two writers that list
+    before either uploads still both upload, because Forgejo has no unique
+    asset name. The complete fix is one uploader per destination, which is
+    a separate decision. A listing that fails or is not implemented by the
+    adapter leaves the upload exactly as before (including its 404 retry).
+    """
+    try:
+        assets = await adapter.list_release_assets(repo, release_id)
+    except NotImplementedError:
+        return False
+    except Exception as exc:  # noqa: BLE001 (a read never adds a failure)
+        logger.warning(
+            f"could not list the assets of release {release_id} on {label} "
+            f"before uploading {asset_name}: {exc}"
+        )
+        return False
+    stored = next(
+        (
+            asset
+            for asset in assets or ()
+            if isinstance(asset, dict) and asset.get("name") == asset_name
+        ),
+        None,
+    )
+    if stored is None:
+        return False
+    difference = _asset_difference(stored, data)
+    if difference is not None:
+        conflict = AssetUploadConflict(f"asset {asset_name} differs ({difference})")
+        conflict.release_id = release_id
+        raise conflict
+    logger.info(
+        "attach-skip destination=%s release_id=%s asset=%s reason=already-stored",
+        label or "-",
+        release_id,
+        asset_name,
+    )
+    return True
 
 
 async def _converge_stored_asset(
@@ -2103,7 +2182,11 @@ async def _publish_to_destination(
     release in some state the by-tag lookup did not show: nothing is attached
     and the duplicate detail (``http=<status> existing_release_id=<id>``) is
     returned, so the caller continues with the existing object. Only the create
-    call is read this way; an upload error stays a failure.
+    call is read this way; an upload error stays a failure. On Forgejo the
+    release is read back after the uploads; a title or notes another writer
+    replaced in the meantime return a duplicate detail too
+    (:func:`_overwritten_after_create`), so that release is judged, not
+    reported written.
 
     ``body_override``, when given, is used as the release body instead of
     ``release_notes``, so a release created here carries the full body with
@@ -2139,7 +2222,73 @@ async def _publish_to_destination(
             adapter, destination.repo, release_id, asset_name, data,
             destination=destination, tag_name=tag_name,
         )
+    if destination.forge == "forgejo":
+        return await _overwritten_after_create(
+            adapter, destination, tag_name, created["id"], release_name, body
+        )
     return None
+
+
+def _normalised_text(value: object) -> str:
+    """Text compared on read-back: line endings unified, outer space stripped."""
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\r\n", "\n").strip()
+
+
+async def _overwritten_after_create(
+    adapter: ForgeAdapter,
+    destination: Destination,
+    tag_name: str,
+    created_id: object,
+    release_name: str,
+    body: str,
+) -> Optional[str]:
+    """Read the release back after a Forgejo create; a duplicate detail if it changed.
+
+    Measured 2026-12-13 on Forgejo 17.0.2 (``body_overwrite_check.log``): two
+    writers right after a ``git push`` both got 201 on the SAME release id
+    (each create converts the push-created tag row), the last one silently
+    replaced title and notes, and both audits said ``published``. After this
+    run's uploads the release is read again by tag: when its title or notes
+    are no longer the ones this create wrote, another writer changed them, and
+    the release is handed to the existing-release judgement (supplement or
+    incomplete) like a duplicate answer, instead of being reported written.
+
+    A fresh create reads back its own title and notes and is unchanged; a
+    read-back that fails or finds nothing gives no evidence and keeps the
+    create's outcome (one extra GET, never an extra failure). The window
+    stays open for a writer that overwrites after this read-back: the last
+    writer reads its own text back, and the earlier one only sees the
+    change if it reads after it.
+    """
+    try:
+        found = await adapter.find_release(destination.repo, tag_name)
+    except Exception as exc:  # noqa: BLE001 (no evidence, keep the outcome)
+        logger.warning(
+            f"could not read back release {created_id} of {destination.repo} "
+            f"after create: {exc}"
+        )
+        return None
+    if not isinstance(found, dict) or found.get("id") is None:
+        return None
+    # A Forgejo release object always carries ``name`` and ``body``; an object
+    # without the key is a detail-less stand-in and is not judged (the same
+    # convention as :func:`_existing_release_problems`).
+    title_changed = "name" in found and (
+        _normalised_text(found["name"]) != _normalised_text(release_name)
+    )
+    body_changed = "body" in found and (
+        _normalised_text(found["body"]) != _normalised_text(body)
+    )
+    if not (title_changed or body_changed):
+        return None
+    logger.warning(
+        f"release {found['id']} of {destination.repo} for {tag_name} no longer "
+        "carries the title and notes this create wrote; judging it as an "
+        "existing release"
+    )
+    return f"http=201 existing_release_id={found['id']} changed_by_another_writer"
 
 
 def _collect_artifacts(artifact_dir: str | Path) -> list[tuple[str, bytes]]:
